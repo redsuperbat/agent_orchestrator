@@ -15,7 +15,7 @@ use color_eyre::{Result, eyre::bail};
 
 /// Run many Claude Code threads side by side in tmux.
 #[derive(Parser)]
-#[command(version)]
+#[command(name = "ao", version)]
 struct Cli {
     #[command(subcommand)]
     command: Option<Internal>,

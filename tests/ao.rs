@@ -402,6 +402,18 @@ fn renaming_beats_the_prompt() {
 }
 
 #[test]
+fn pasted_prompts_name_the_thread_too() {
+    let t = Tmux::start();
+    t.keys(&["n"]);
+    t.sees("New thread");
+    t.keys(&["Enter"]);
+    t.sees("● new thread");
+    // Escaped once for the JSON event, and once for the script that writes it.
+    t.tell(r#"<pasted_content id=\\"0446\\">\\nmend it\\n</pasted_content>"#);
+    t.sees("✓ mend it");
+}
+
+#[test]
 fn a_thread_can_start_in_another_mode() {
     let t = Tmux::start();
     t.thread("alpha");

@@ -95,3 +95,13 @@ impl Event {
         (new != current).then_some(new)
     }
 }
+
+/// A prompt as the user wrote it: Claude puts tags around pasted text.
+pub fn without_tags(prompt: &str) -> String {
+    let is_tag = |l: &str| {
+        let l = l.trim();
+        l == "</pasted_content>" || l.starts_with("<pasted_content") && l.ends_with('>')
+    };
+    let lines: Vec<&str> = prompt.lines().filter(|l| !is_tag(l)).collect();
+    lines.join("\n").trim().to_string()
+}

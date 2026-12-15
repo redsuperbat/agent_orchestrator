@@ -1,7 +1,7 @@
 //! `ao hook`: Claude runs this on every event, with the details on stdin.
 
 use crate::{
-    claude::Event,
+    claude::{self, Event},
     config,
     db::{Db, Status, Thread},
     git,
@@ -48,7 +48,8 @@ fn try_run() -> Result<()> {
 fn apply(db: &Db, t: &Thread, event: &Event) -> Result<()> {
     // The status is saved before the snapshot, which can take a moment.
     if event.hook_event_name == "UserPromptSubmit" && event.agent_id.is_none() {
-        let turn = db.start_turn(t, &event.session_id, &event.prompt)?;
+        let prompt = claude::without_tags(&event.prompt);
+        let turn = db.start_turn(t, &event.session_id, &prompt)?;
         if let Some(tree) = git::snapshot(&t.cwd) {
             git::keep(&t.cwd, &t.id, turn, "start", &tree);
             db.set_start_tree(turn, &tree)?;

@@ -1,0 +1,94 @@
+# agent_orchestrator
+
+`ao` runs many Claude Code threads side by side in tmux. The sidebar lists your threads by project, and the selected one's real Claude Code session runs beside it. Threads outlast their agent: quit, reboot, and resume them later.
+
+## Install
+
+```sh
+nix build            # result/bin/ao
+nix profile install  # or add this flake as an input and use packages.${system}.default
+```
+
+It needs `tmux`, `git` and `claude` on your `PATH`. `lazygit` and `direnv` are used when you have them.
+
+Run `ao` inside tmux. Press `a` to add a project, then `n` to start a thread.
+
+## Keys
+
+| Key | Action |
+| --- | --- |
+| `j` / `k`, `g` / `G` | Select a thread and show it |
+| `enter` | Go to the agent; resumes it when stopped |
+| `tab` | Next thread that needs you |
+| `n` | New thread, optionally in a new worktree |
+| `a` | Add a project |
+| `d` | Review changes |
+| `l` | Open lazygit in the thread's folder |
+| `r` / `x` | Resume / stop the agent |
+| `R` | Rename |
+| `s` | Settle a finished thread; again to undo |
+| `z` | Snooze; again to wake. It also wakes when it needs you |
+| `v` | List snoozed and settled threads too |
+| `/` | Search titles, branches, projects and prompts |
+| `D` | Delete the thread with its worktree, or an empty project |
+| `q` | Quit; agents keep running |
+
+To get back from the agent to the sidebar, use your tmux keys for moving between panes.
+
+### Reviewing
+
+| Key | Action |
+| --- | --- |
+| `1` / `2` / `3` | Uncommitted changes / one turn / the whole branch |
+| `[` / `]` | Previous / next turn |
+| `j` / `k`, `J` / `K` | Move by line / by file |
+| `v`, `c`, `x` | Select lines, comment on them, remove a comment |
+| `S` | Put all comments in the agent's input box, for you to send |
+
+## Status
+
+| Icon | Meaning |
+| --- | --- |
+| `!` | Waiting for you: a permission, a question, or a dialog at startup |
+| `✓` | Done; green until you have seen it |
+| spinner | Working |
+| `⊘` / `✕` | Interrupted / failed |
+| `●` / `○` | Ready for a prompt / stopped |
+
+After you approve a command, its thread shows `!` until that command finishes: Claude doesn't report the approval itself.
+
+## Config
+
+Optional, in `~/.config/agent_orchestrator/config.toml`:
+
+```toml
+claude = "claude"           # program to start
+mode = "bypassPermissions"  # or auto, acceptEdits, manual, plan
+sidebar_width = 34
+post_create = ["direnv allow"]  # run in every new worktree
+
+[project."~/Workspace/app"]
+post_create = ["direnv allow", "npm ci"]  # replaces the list above
+```
+
+**New threads never ask for permission by default.** Set `mode`, or pick another one when you start a thread.
+
+## How it works
+
+- Agents run in a detached tmux session, `ao-agents`. The selected one is swapped into the pane beside the sidebar.
+- Claude reports what it does through hooks passed at launch, so your own Claude settings stay as they are.
+- Threads are kept in `~/.local/share/agent_orchestrator/state.db`, with your prompts and Claude's last answers. Full conversations stay with Claude.
+- Each turn's start and end is saved in the repository as a git tree under `refs/ao/`. Untracked files that aren't ignored are included. Your branches, history and staging area stay as they are, and deleting a thread removes them.
+- Worktrees go in `<repo>__worktrees/`.
+- `AO_HOME` puts config and data in one folder of your choice.
+
+Closing the sidebar's whole tmux window also closes the agent shown in it. Its thread can be resumed.
+
+## Development
+
+```sh
+cargo build
+cargo clippy --all-targets -- -D warnings
+cargo fmt
+cargo test  # starts tmux servers of its own
+```
