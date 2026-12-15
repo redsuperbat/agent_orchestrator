@@ -4,7 +4,6 @@
 use std::{
     path::Path,
     process::Command,
-    sync::atomic::{AtomicU32, Ordering},
     time::{Duration, Instant},
 };
 use tempfile::TempDir;
@@ -12,7 +11,6 @@ use tempfile::TempDir;
 const AO: &str = env!("CARGO_BIN_EXE_ao");
 
 struct Tmux {
-    socket: String,
     dir: TempDir,
 }
 
@@ -25,10 +23,7 @@ impl Drop for Tmux {
 impl Tmux {
     /// A shell in a git repository, in a 120x40 window.
     fn shell() -> Self {
-        static COUNT: AtomicU32 = AtomicU32::new(0);
-        let n = COUNT.fetch_add(1, Ordering::Relaxed);
         let t = Self {
-            socket: format!("ao-test-{}-{n}", std::process::id()),
             dir: tempfile::tempdir().unwrap(),
         };
         std::fs::create_dir(t.path("repo")).unwrap();
@@ -93,7 +88,8 @@ impl Tmux {
 
     fn command(&self, args: &[&str]) -> Command {
         let mut c = Command::new("tmux");
-        c.args(["-L", &self.socket, "-f", "/dev/null"]).args(args);
+        c.args(["-S", &self.path("tmux"), "-f", "/dev/null"])
+            .args(args);
         c.env_remove("TMUX").env_remove("TMUX_PANE");
         c
     }
