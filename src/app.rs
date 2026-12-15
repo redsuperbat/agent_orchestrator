@@ -459,8 +459,8 @@ impl App {
         }
         // Swapping panes would end a zoom.
         if !self.modal.as_ref().is_some_and(Modal::is_wide) {
-            self.screen
-                .show(thread.as_ref().and_then(|t| t.pane_id.as_deref()))?;
+            let agent = thread.as_ref().and_then(|t| t.pane_id.as_deref());
+            self.screen.show(id, agent)?;
             if self.viewed && thread.as_ref().is_some_and(|t| t.unread) {
                 let id = thread.map(|t| t.id).unwrap_or_default();
                 self.db.mark_read(&id)?;
@@ -660,7 +660,7 @@ impl App {
         if archived
             && matches!(
                 key.code,
-                KeyCode::Char('x' | 'R' | 's' | 'z' | 'd' | 'l' | 'e')
+                KeyCode::Char('x' | 'R' | 's' | 'z' | 'd' | 'l' | 'e' | 't')
             )
         {
             bail!("it is archived: enter brings it back");
@@ -732,6 +732,7 @@ impl App {
                 self.screen.popup(&dir, &["lazygit"])?;
             }
             KeyCode::Char('e') => self.open_editor()?,
+            KeyCode::Char('t') => self.open_terminal()?,
             KeyCode::Char('?') => self.open(Modal::Help)?,
             _ => {}
         }
@@ -757,10 +758,7 @@ impl App {
             Some(Sel::Project(_)) => self.projects[self.current_project()].path.clone(),
             _ => self.thread()?.cwd,
         };
-        // tmux would start in another folder without a word.
-        if !Path::new(&dir).is_dir() {
-            bail!("there is no folder {dir}");
-        }
+        check_folder(&dir)?;
         let editor = std::env::var("EDITOR").unwrap_or_default();
         if editor.trim().is_empty() {
             bail!("$EDITOR is not set");
@@ -768,6 +766,15 @@ impl App {
         // Through a shell, as it can have arguments. An error stays on screen.
         let command = format!("{editor} || {{ echo 'Press enter to close.'; read -r _; }}");
         self.screen.popup(&dir, &["sh", "-c", &command])
+    }
+
+    /// Go to the thread's terminal, below its agent.
+    fn open_terminal(&mut self) -> Result<()> {
+        // Its shell may have ended just now.
+        self.poll()?;
+        let t = self.thread()?;
+        check_folder(&t.cwd)?;
+        self.screen.focus_terminal(&t.id, &t.cwd)
     }
 
     fn launch(&mut self, t: &Thread) -> Result<()> {
@@ -799,6 +806,7 @@ impl App {
             bail!("the agent is still busy: stop it with x first");
         }
         self.db.settle(&t.id)?;
+        self.screen.close_terminal(&t.id);
         self.stop(&t)?;
         self.say(format!("Settled \"{}\"", t.title));
         Ok(())
@@ -1133,6 +1141,7 @@ impl App {
             _ => return Ok(()),
         }
         let project = self.db.project_of(&t.id)?;
+        self.screen.close_terminal(&t.id);
         self.stop(&t)?;
         // Written down first: without saved files, bringing it back uses the worktree as it is.
         self.db.archive(&t.id, t.needs_setup || frees_worktree)?;
@@ -1207,6 +1216,7 @@ impl App {
         let (t, owns_folder) = (d.thread.clone(), d.owns_folder);
         self.close_modal()?;
         let project = self.db.project_of(&t.id)?;
+        self.screen.close_terminal(&t.id);
         self.stop(&t)?;
         self.removing.insert(t.id.clone());
         let done = self.jobs.0.clone();
@@ -1454,6 +1464,14 @@ impl App {
             }
         }
     }
+}
+
+/// tmux would start in another folder without a word.
+fn check_folder(dir: &str) -> Result<()> {
+    if !Path::new(dir).is_dir() {
+        bail!("there is no folder {dir}");
+    }
+    Ok(())
 }
 
 /// Save a thread's worktree in the repository and remove it. Also tells whether it was saved.

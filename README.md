@@ -27,6 +27,7 @@ Run `ao` inside tmux. Press `a` to add a project, then `n` to start a thread. Fo
 | `d` | Review changes |
 | `l` | Open lazygit in the thread's folder |
 | `e` | Run `$EDITOR` in the thread's folder, or an empty project's |
+| `t` | Open the thread's terminal, or go to it |
 | `r` / `x` | Resume / stop the agent |
 | `R` | Have Claude name the thread after what it is working on |
 | `E` | Edit the name |
@@ -35,7 +36,7 @@ Run `ao` inside tmux. Press `a` to add a project, then `n` to start a thread. Fo
 | `v` | List snoozed, settled and archived threads too |
 | `/` | Search titles, branches, projects and prompts |
 | `D` | Archive the thread; on an archived one, delete it for good. Also removes an empty project |
-| `q` | Quit; agents keep running |
+| `q` | Quit; agents and terminals keep running |
 
 To get back from the agent to the sidebar, use your tmux keys for moving between panes. Or run `ao` in any other pane: there is only one sidebar, and a second `ao` takes you to it.
 
@@ -58,6 +59,12 @@ A thread starts out named after its first prompt. Claude then keeps the name in 
 A name you type with `E` stays until you press `R`, which also turns automatic naming back on for that thread.
 
 Each naming is a separate `claude -p` call on Haiku that reads a copy of the conversation, without tools. Nothing is added to the session itself. It counts towards your usage, about $0.01 for a conversation of 50,000 tokens. `auto_name = false` leaves only `R`.
+
+### Terminals
+
+`t` opens your shell in the thread's folder, below its agent. Each thread can have one. It is shown whenever its thread is selected, and what you started in it keeps running while you look at other threads, stop the agent or quit `ao`.
+
+Leave the shell to close the terminal. Settling, archiving or deleting the thread closes it too, and ends what runs in it.
 
 ### Threads without a project
 
@@ -131,14 +138,14 @@ post_create = ["npm ci"]  # replaces the list above
 
 ## How it works
 
-- Agents run in a detached tmux session, `ao-agents`. The selected one is swapped into the pane beside the sidebar.
+- Agents run in a detached tmux session, `ao-agents`. The selected one is swapped into the pane beside the sidebar, and its terminal is moved below it.
 - Claude reports what it does through hooks passed at launch, so your own Claude settings stay as they are.
 - Threads are kept in `~/.local/share/agent_orchestrator/state.db`, with your prompts and Claude's last answers. Full conversations stay with Claude.
 - Each turn's start and end is saved in the repository as a git tree under `refs/ao/`. Untracked files that aren't ignored are included. Your branches, history and staging area stay as they are, and deleting a thread for good removes them.
 - Worktrees go in `<repo>__worktrees/`. If you have allowed the project's `.envrc` in direnv, an identical one in a new worktree is allowed too.
 - `AO_HOME` puts config and data in one folder of your choice.
 
-Closing the sidebar's whole tmux window also closes the agent shown in it. Its thread can be resumed.
+Closing the sidebar's whole tmux window also closes the agent and terminal shown in it. The thread can be resumed.
 
 ## Development
 

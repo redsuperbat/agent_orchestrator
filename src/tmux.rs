@@ -1,5 +1,6 @@
 //! Agents live in windows of a detached tmux session. The selected one is swapped into the pane
-//! beside the sidebar, where a placeholder otherwise sits.
+//! beside the sidebar, where a placeholder otherwise sits. A thread's terminal goes below its agent,
+//! and has a window in that session while another thread is selected.
 
 use crate::{config, hook::THREAD_VAR};
 use color_eyre::{
@@ -7,6 +8,7 @@ use color_eyre::{
     eyre::{bail, eyre},
 };
 use std::{
+    collections::HashMap,
     io::Write,
     process::{Command, Stdio},
 };
@@ -14,7 +16,10 @@ use std::{
 const SESSION: &str = "ao-agents";
 /// Pane options that mark what is ours. Panes without them are never touched.
 const THREAD_TAG: &str = "@ao_thread";
+const TERMINAL_TAG: &str = "@ao_terminal";
 const PLACEHOLDER_TAG: &str = "@ao_placeholder";
+/// How much of the agent's height its terminal takes.
+const TERMINAL_HEIGHT: &str = "30%";
 
 fn tmux(args: &[&str]) -> Result<String> {
     let out = Command::new("tmux").args(args).output()?;
@@ -30,7 +35,10 @@ pub struct Pane {
     pub session: String,
     pub window: String,
     pub dead: bool,
+    /// The thread whose agent runs in it.
     pub thread: Option<String>,
+    /// The thread whose terminal it is.
+    terminal: Option<String>,
     placeholder: bool,
     /// How many terminals show the pane's window.
     viewers: u16,
@@ -39,7 +47,8 @@ pub struct Pane {
 }
 
 const PANE_FORMAT: &str = "#{pane_id}\t#{session_name}\t#{window_id}\t#{pane_dead}\t#{@ao_thread}\t\
-    #{@ao_placeholder}\t#{window_active_clients}\t#{window_width}\t#{window_zoomed_flag}";
+    #{@ao_terminal}\t#{@ao_placeholder}\t#{window_active_clients}\t#{window_width}\t\
+    #{window_zoomed_flag}";
 
 fn parse_pane(line: &str) -> Option<Pane> {
     let f: Vec<&str> = line.split('\t').collect();
@@ -49,6 +58,7 @@ fn parse_pane(line: &str) -> Option<Pane> {
         window,
         dead,
         thread,
+        terminal,
         placeholder,
         viewers,
         width,
@@ -63,6 +73,7 @@ fn parse_pane(line: &str) -> Option<Pane> {
         window: window.into(),
         dead: dead == "1",
         thread: (!thread.is_empty()).then(|| thread.into()),
+        terminal: (!terminal.is_empty()).then(|| terminal.into()),
         placeholder: !placeholder.is_empty(),
         viewers: viewers.parse().unwrap_or(0),
         window_width: width.parse().unwrap_or(0),
@@ -82,13 +93,17 @@ fn panes() -> Result<Vec<Pane>> {
     Ok(panes)
 }
 
-/// The sidebar's pane and the one beside it.
+/// The sidebar's pane and the ones beside it.
 pub struct Screen {
     sidebar: String,
     width: u16,
     placeholder: String,
     /// The agent swapped in for the placeholder.
     shown: Option<String>,
+    /// The terminal below it.
+    shown_terminal: Option<String>,
+    /// Every terminal's pane, by thread.
+    terminals: HashMap<String, String>,
     window_width: u16,
     ao: String,
 }
@@ -102,6 +117,8 @@ impl Screen {
             width,
             placeholder: String::new(),
             shown: None,
+            shown_terminal: None,
+            terminals: HashMap::new(),
             window_width: 0,
             ao,
         };
@@ -112,9 +129,10 @@ impl Screen {
     /// Start from a clean layout: after a crash, or when the user closed the pane beside us.
     fn rebuild(&mut self) -> Result<()> {
         self.shown = None;
+        self.shown_terminal = None;
         let panes = panes()?;
         for p in &panes {
-            if p.thread.is_some() && p.session != SESSION {
+            if (p.thread.is_some() || p.terminal.is_some()) && p.session != SESSION {
                 park(&p.id)?;
             }
         }
@@ -145,11 +163,22 @@ impl Screen {
 
     /// The size agents are shown at, so a new one does not have to redraw.
     pub fn agent_size(&self) -> Result<String> {
-        size(self.shown.as_deref().unwrap_or(&self.placeholder))
+        size(self.beside())
     }
 
-    /// Show this agent beside the sidebar, or the placeholder for None.
-    pub fn show(&mut self, pane: Option<&str>) -> Result<()> {
+    /// The pane beside the sidebar.
+    fn beside(&self) -> &str {
+        self.shown.as_deref().unwrap_or(&self.placeholder)
+    }
+
+    /// Show this thread's agent beside the sidebar, and its terminal below that if it has one.
+    pub fn show(&mut self, thread: Option<&str>, agent: Option<&str>) -> Result<()> {
+        self.show_agent(agent)?;
+        self.show_terminal(thread)
+    }
+
+    /// Show this agent, or the placeholder for None.
+    fn show_agent(&mut self, pane: Option<&str>) -> Result<()> {
         if self.shown.as_deref() == pane {
             return Ok(());
         }
@@ -173,9 +202,79 @@ impl Screen {
         Ok(())
     }
 
+    /// Show this thread's terminal, or nothing when it has none.
+    fn show_terminal(&mut self, thread: Option<&str>) -> Result<()> {
+        let find = |s: &Self| thread.and_then(|t| s.terminals.get(t).cloned());
+        if find(self) == self.shown_terminal {
+            return Ok(());
+        }
+        // A shell can have ended since the last poll.
+        self.find_terminals(&panes()?);
+        let new = find(self);
+        match (&self.shown_terminal, &new) {
+            (old, new) if old == new => {}
+            // Swapping leaves the agent's size alone.
+            (Some(old), Some(new)) => {
+                tmux(&["swap-pane", "-d", "-s", new, "-t", old])?;
+            }
+            (Some(old), None) => park(old)?,
+            (None, Some(new)) => {
+                let mut args = vec!["join-pane", "-d", "-v", "-l", TERMINAL_HEIGHT];
+                args.extend(["-s", new, "-t", self.beside()]);
+                tmux(&args)?;
+            }
+            (None, None) => {}
+        }
+        self.shown_terminal = new;
+        Ok(())
+    }
+
+    fn find_terminals(&mut self, panes: &[Pane]) {
+        let terminals = panes.iter();
+        self.terminals = terminals
+            .filter_map(|p| Some((p.terminal.clone()?, p.id.clone())))
+            .collect();
+        self.shown_terminal
+            .take_if(|shown| !panes.iter().any(|p| p.id == *shown));
+    }
+
+    /// Go to the terminal of the thread that is shown. Starts the user's shell in this folder when
+    /// there is none yet.
+    pub fn focus_terminal(&mut self, thread: &str, cwd: &str) -> Result<()> {
+        if let Some(pane) = &self.shown_terminal {
+            return tmux(&["select-pane", "-t", pane]).map(drop);
+        }
+        // For `ao new`, as in the agent.
+        let id = format!("{THREAD_VAR}={thread}");
+        let env = home_env();
+        let mut args = vec!["split-window", "-v", "-l", TERMINAL_HEIGHT];
+        args.extend(["-P", "-F", "#{pane_id}", "-t", self.beside()]);
+        args.extend(["-c", cwd, "-e", &id]);
+        if let Some(env) = &env {
+            args.extend(["-e", env]);
+        }
+        let pane = tmux(&args)?;
+        let mut args = vec!["set", "-p", "-t", &pane, TERMINAL_TAG, thread, ";"];
+        // Whatever the user's default is: leaving the shell closes the terminal.
+        args.extend(["set", "-p", "-t", &pane, "remain-on-exit", "off"]);
+        tmux(&args)?;
+        self.terminals.insert(thread.into(), pane.clone());
+        self.shown_terminal = Some(pane);
+        Ok(())
+    }
+
+    /// End a thread's terminal and what runs in it, if it has one.
+    pub fn close_terminal(&mut self, thread: &str) {
+        if let Some(pane) = self.terminals.remove(thread) {
+            self.shown_terminal.take_if(|shown| *shown == pane);
+            // Gone already is fine.
+            let _ = tmux(&["kill-pane", "-t", &pane]);
+        }
+    }
+
     pub fn kill(&mut self, pane: &str) -> Result<()> {
         if self.shown.as_deref() == Some(pane) {
-            self.show(None)?;
+            self.show_agent(None)?;
         }
         // Gone already is fine.
         let _ = tmux(&["kill-pane", "-t", pane]);
@@ -192,20 +291,23 @@ impl Screen {
         };
         let (window, width, zoomed, viewers) =
             (me.window.clone(), me.window_width, me.zoomed, me.viewers);
-        let beside = self.shown.as_deref().unwrap_or(&self.placeholder);
-        if find(&self.placeholder).is_none() || find(beside).is_none_or(|p| p.window != window) {
+        let terminal = self.shown_terminal.as_deref().and_then(find);
+        if find(&self.placeholder).is_none()
+            || find(self.beside()).is_none_or(|p| p.window != window)
+            || terminal.is_some_and(|p| p.window != window)
+        {
             self.rebuild()?;
             all = panes()?;
         } else if width != self.window_width && !zoomed {
             self.fit()?;
         }
+        self.find_terminals(&all);
         all.retain(|p| p.thread.is_some());
         Ok((all, viewers > 0))
     }
 
     pub fn focus_agent(&self) -> Result<()> {
-        let pane = self.shown.as_deref().unwrap_or(&self.placeholder);
-        tmux(&["select-pane", "-t", pane]).map(drop)
+        tmux(&["select-pane", "-t", self.beside()]).map(drop)
     }
 
     /// Let the sidebar fill the window, or go back.
@@ -252,9 +354,9 @@ impl Screen {
         Ok(())
     }
 
-    /// Send the agent back to its own window, where it keeps running.
+    /// Send the agent and its terminal to windows of their own, where they keep running.
     pub fn close(&mut self) {
-        let _ = self.show(None);
+        let _ = self.show(None, None);
         let _ = tmux(&["kill-pane", "-t", &self.placeholder]);
     }
 }

@@ -1044,6 +1044,139 @@ fn without_an_editor_it_says_so() {
     t.sees("$EDITOR is not set");
 }
 
+// Terminals
+
+/// Press t, and wait for a new terminal that has the focus.
+#[track_caller]
+fn open_terminal(t: &Tmux) {
+    t.run(&["set", "-g", "default-shell", "/bin/sh"]);
+    t.keys(&["t"]);
+    t.wait("terminal", |_, _| t.panes() == 3 && focus(t) == "2");
+}
+
+fn focus(t: &Tmux) -> String {
+    t.run(&["display", "-p", "-t", "main:0", "#{pane_index}"])
+}
+
+/// Type a line into the terminal below the agent.
+fn type_in_terminal(t: &Tmux, text: &str) {
+    t.run(&["send-keys", "-t", "main:0.2", text, "Enter"]);
+}
+
+#[track_caller]
+fn terminal_says(t: &Tmux, text: &str) {
+    t.wait(&format!("{text} in the terminal"), |_, _| {
+        let screen = t.run(&["capture-pane", "-p", "-J", "-t", "main:0.2"]);
+        screen.lines().any(|l| l.trim_end() == text)
+    });
+}
+
+/// Wait until only the sidebar and the empty pane beside it are left, in all sessions.
+#[track_caller]
+fn nothing_else_runs(t: &Tmux) {
+    t.wait("end of the terminal", |_, _| {
+        t.run(&["list-panes", "-a"]).lines().count() == 2
+    });
+}
+
+#[test]
+fn a_terminal_stays_with_its_thread() {
+    let t = Tmux::start();
+    t.begin_in_worktree("alpha");
+    t.agent_says("did alpha");
+    open_terminal(&t);
+    type_in_terminal(&t, "mine=alpha; echo \"in $PWD\"");
+    terminal_says(&t, &format!("in {}", t.path("repo__worktrees/alpha")));
+
+    // Another thread has none until it is asked for, and then its own.
+    t.thread("beta");
+    t.wait("no terminal", |_, _| t.panes() == 2);
+    open_terminal(&t);
+    type_in_terminal(&t, "echo \"beta has [$mine]\"");
+    terminal_says(&t, "beta has []");
+    t.keys(&["G"]);
+    t.agent_says("did alpha");
+    type_in_terminal(&t, "echo \"alpha has [$mine]\"");
+    terminal_says(&t, "alpha has [alpha]");
+
+    // t goes to the one there is.
+    t.run(&["select-pane", "-t", "main:0.0"]);
+    t.keys(&["t"]);
+    t.wait("focus", |_, _| focus(&t) == "2");
+    assert_eq!(t.panes(), 3);
+
+    // It outlasts the agent and the sidebar.
+    t.keys(&["x"]);
+    t.sees("○ alpha");
+    terminal_says(&t, "alpha has [alpha]");
+    t.keys(&["q"]);
+    t.wait("sidebar gone", |_, _| t.panes() == 1);
+    t.open();
+    terminal_says(&t, "alpha has [alpha]");
+    t.agent_says("Press enter to resume");
+}
+
+#[test]
+fn leaving_the_shell_closes_the_terminal() {
+    let t = Tmux::start();
+    t.thread("alpha");
+    open_terminal(&t);
+    type_in_terminal(&t, "exit");
+    t.wait("end of the terminal", |_, _| t.panes() == 2);
+    // At once, before ao has looked again.
+    open_terminal(&t);
+    type_in_terminal(&t, "exit");
+    t.wait("end of the terminal", |_, _| t.panes() == 2);
+    t.thread("beta");
+    t.keys(&["G"]);
+    t.agent_says("did alpha");
+    t.misses("tmux:");
+}
+
+#[test]
+fn closing_the_agents_pane_keeps_the_terminal() {
+    let t = Tmux::start();
+    t.thread("alpha");
+    open_terminal(&t);
+    type_in_terminal(&t, "echo still $((40 + 2))");
+    terminal_says(&t, "still 42");
+    t.run(&["kill-pane", "-t", "main:0.1"]);
+    t.sees("○ alpha");
+    t.agent_says("Press enter to resume");
+    terminal_says(&t, "still 42");
+    assert_eq!(t.panes(), 3);
+}
+
+#[test]
+fn settling_or_archiving_a_thread_closes_its_terminal() {
+    let t = Tmux::start();
+    t.thread("alpha");
+    open_terminal(&t);
+    t.keys(&["s"]);
+    t.sees("1 settled");
+    nothing_else_runs(&t);
+
+    t.thread("beta");
+    open_terminal(&t);
+    t.archive("beta");
+    nothing_else_runs(&t);
+
+    // An archived thread gets no new one.
+    t.keys(&["v"]);
+    t.sees("Archived");
+    t.keys(&["G", "t"]);
+    t.sees("it is archived");
+    nothing_else_runs(&t);
+}
+
+#[test]
+fn a_terminal_needs_a_thread() {
+    let t = Tmux::start();
+    t.keys(&["t"]);
+    t.sees("no thread selected");
+    assert_eq!(t.panes(), 2);
+}
+
 // Worktrees
 
 #[test]

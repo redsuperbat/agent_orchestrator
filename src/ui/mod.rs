@@ -30,6 +30,7 @@ const KEYS: &[(&str, &str)] = &[
     ("d", "review changes"),
     ("l", "lazygit"),
     ("e", "run $EDITOR in the folder"),
+    ("t", "open the thread's terminal, or go to it"),
     ("r", "resume"),
     ("x", "stop the agent"),
     ("R", "name it after what it is working on"),
@@ -39,7 +40,7 @@ const KEYS: &[(&str, &str)] = &[
     ("v", "list snoozed, settled and archived threads too"),
     ("/", "search titles, branches, projects and prompts"),
     ("D", "archive the thread; again to delete it"),
-    ("q", "quit; agents keep running"),
+    ("q", "quit; agents and terminals keep running"),
 ];
 
 pub fn draw(f: &mut Frame, app: &mut App) {
