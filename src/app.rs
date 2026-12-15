@@ -1,4 +1,4 @@
-//! The s.into_iter().any(|id| !(self.viewedebar's state, and what its keys do.
+//! The sidebar's state, and what its keys do.
 
 use crate::{
     claude,
@@ -40,7 +40,6 @@ const NOTICE_TIME: Duration = Duration::from_secs(6);
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Sel {
-    /// Only projects without visible threads can be selected.
     Project(i64),
     Thread(String),
 }
@@ -48,8 +47,9 @@ pub enum Sel {
 /// A line in the list, by index into `projects` or `threads`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Row {
-    Project(usize),
     Thread(usize),
+    /// Only projects without visible threads have a line, below all threads.
+    Project(usize),
 }
 
 pub enum Modal {
@@ -424,14 +424,13 @@ impl App {
         self.projects.sort_by_key(|p| p.id == self.scratch);
         self.threads = self.db.threads()?;
         let now = db::now();
-        self.threads
-            .sort_by_key(|t| (t.rank(now), std::cmp::Reverse(t.updated_at)));
+        self.threads.sort_by_key(|t| t.order(now));
         // When the selected thread left the list, take the one that moved into its place.
         let rows = self.rows();
         if !rows.iter().any(|r| self.is_selected(*r)) {
             let at = at.unwrap_or(0);
-            let next = rows.iter().skip(at).chain(rows.iter().take(at).rev());
-            self.selected = next.filter_map(|r| self.sel(*r)).next();
+            let next = rows.get(at).or(rows.last());
+            self.selected = next.map(|r| self.sel(*r));
         }
         self.show()
     }
@@ -482,41 +481,33 @@ impl App {
             .filter
             .as_ref()
             .is_some_and(|(text, _)| !text.is_empty());
-        let mut rows = Vec::new();
-        for (i, p) in self.projects.iter().enumerate() {
-            let threads = self.threads.iter().enumerate();
-            let before = rows.len();
+        let threads = self.threads.iter().enumerate();
+        let visible: Vec<_> = threads.filter(|(_, t)| self.is_visible(t)).collect();
+        let mut rows: Vec<Row> = visible.iter().map(|(i, _)| Row::Thread(*i)).collect();
+        if !searching {
+            let used: HashSet<i64> = visible.iter().map(|(_, t)| t.project_id).collect();
+            let projects = self.projects.iter().enumerate();
             rows.extend(
-                threads
-                    .filter(|(_, t)| t.project_id == p.id && self.is_visible(t))
-                    .map(|(i, _)| Row::Thread(i)),
+                projects
+                    .filter(|(_, p)| p.id != self.scratch && !used.contains(&p.id))
+                    .map(|(i, _)| Row::Project(i)),
             );
-            if rows.len() > before || !(searching || p.id == self.scratch) {
-                rows.insert(before, Row::Project(i));
-            }
         }
         rows
     }
 
     pub fn is_selected(&self, row: Row) -> bool {
         match (&self.selected, row) {
-            (Some(Sel::Project(id)), Row::Project(i)) => {
-                self.projects[i].id == *id && self.sel(row).is_some()
-            }
+            (Some(Sel::Project(id)), Row::Project(i)) => self.projects[i].id == *id,
             (Some(Sel::Thread(id)), Row::Thread(i)) => self.threads[i].id == *id,
             _ => false,
         }
     }
 
-    fn sel(&self, row: Row) -> Option<Sel> {
+    fn sel(&self, row: Row) -> Sel {
         match row {
-            Row::Thread(i) => Some(Sel::Thread(self.threads[i].id.clone())),
-            Row::Project(i) => {
-                let id = self.projects[i].id;
-                let mut threads = self.threads.iter().filter(|t| t.project_id == id);
-                let empty = !threads.any(|t| self.is_visible(t));
-                empty.then_some(Sel::Project(id))
-            }
+            Row::Thread(i) => Sel::Thread(self.threads[i].id.clone()),
+            Row::Project(i) => Sel::Project(self.projects[i].id),
         }
     }
 
@@ -544,13 +535,12 @@ impl App {
 
     fn move_by(&mut self, by: isize) -> Result<()> {
         let rows = self.rows();
-        let sels: Vec<Sel> = rows.iter().filter_map(|r| self.sel(*r)).collect();
-        if sels.is_empty() {
+        if rows.is_empty() {
             return Ok(());
         }
-        let at = sels.iter().position(|s| Some(s) == self.selected.as_ref());
-        let to = at.map_or(0, |at| at.saturating_add_signed(by).min(sels.len() - 1));
-        self.select(sels[to].clone())
+        let at = rows.iter().position(|r| self.is_selected(*r));
+        let to = at.map_or(0, |at| at.saturating_add_signed(by).min(rows.len() - 1));
+        self.select(self.sel(rows[to]))
     }
 
     /// The next thread that needs the user, in any project.
@@ -563,8 +553,8 @@ impl App {
             matches!(r, Row::Thread(i) if self.threads[*i].needs_you(now)
                 || self.threads[*i].status == Status::Interrupted)
         });
-        match next.and_then(|r| self.sel(r)) {
-            Some(sel) => self.select(sel),
+        match next {
+            Some(row) => self.select(self.sel(row)),
             None => {
                 self.say("Nothing needs you");
                 Ok(())

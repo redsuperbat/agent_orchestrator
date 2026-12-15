@@ -123,7 +123,19 @@ pub struct Thread {
     pub unread: bool,
     pub lifecycle: Lifecycle,
     pub snooze_until: Option<i64>,
+    /// When it last came back to the user, or got its prompt while the agent works on one.
     pub updated_at: i64,
+}
+
+/// The parts of the list, from top to bottom.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Group {
+    /// The agent can't go on without the user.
+    Blocked,
+    YourTurn,
+    Working,
+    Snoozed,
+    Settled,
 }
 
 /// A turn this old says enough to name the thread after it.
@@ -142,19 +154,27 @@ impl Thread {
         }
     }
 
-    /// Order in the list: what needs the user first.
-    pub fn rank(&self, now: i64) -> u8 {
+    pub fn group(&self, now: i64) -> Group {
         match self.status {
-            _ if self.lifecycle == Lifecycle::Settled => 8,
-            _ if self.lifecycle == Lifecycle::Snoozed => 7,
-            Status::Waiting => 0,
-            Status::Starting if self.needs_you(now) => 0,
-            Status::Failed | Status::Interrupted => 1,
-            _ if self.unread => 2,
-            Status::Working | Status::Starting => 3,
-            Status::Ready | Status::Done => 4,
-            Status::Stopped => 5,
+            _ if self.lifecycle == Lifecycle::Settled => Group::Settled,
+            _ if self.lifecycle == Lifecycle::Snoozed => Group::Snoozed,
+            Status::Waiting => Group::Blocked,
+            Status::Starting if self.needs_you(now) => Group::Blocked,
+            Status::Working => Group::Working,
+            // Without a prompt it will be the user's turn right away.
+            Status::Starting if self.initial_prompt.is_some() => Group::Working,
+            _ => Group::YourTurn,
         }
+    }
+
+    /// Order in the list: the latest first in each group, and the next to wake among the snoozed.
+    pub fn order(&self, now: i64) -> (Group, i64) {
+        let group = self.group(now);
+        let at = match (group, self.snooze_until) {
+            (Group::Snoozed, Some(until)) => until,
+            _ => -self.updated_at,
+        };
+        (group, at)
     }
 }
 
@@ -504,7 +524,8 @@ impl Db {
     pub fn launching(&self, id: &str) -> Result<()> {
         self.0.execute(
             "UPDATE threads SET pane_id = NULL, status = 'starting', status_at = ?1, unread = 0, \
-             lifecycle = 'active', snooze_until = NULL, updated_at = ?1 WHERE id = ?2",
+             updated_at = CASE lifecycle WHEN 'active' THEN updated_at ELSE ?1 END, \
+             lifecycle = 'active', snooze_until = NULL WHERE id = ?2",
             params![now(), id],
         )?;
         Ok(())
@@ -518,7 +539,8 @@ impl Db {
 
     pub fn stopped(&self, id: &str) -> Result<()> {
         self.0.execute(
-            "UPDATE threads SET pane_id = NULL, status = 'stopped', status_at = ? WHERE id = ?",
+            "UPDATE threads SET pane_id = NULL, status = 'stopped', status_at = ?1, \
+             updated_at = CASE status WHEN 'working' THEN ?1 ELSE updated_at END WHERE id = ?2",
             params![now(), id],
         )?;
         Ok(())
@@ -533,8 +555,11 @@ impl Db {
     }
 
     pub fn set_status(&self, id: &str, status: Status, unread: bool) -> Result<()> {
+        // Going on after an approval, or closing an agent that was done, doesn't bring it back.
         self.0.execute(
-            "UPDATE threads SET status = ?1, status_at = ?2, updated_at = ?2, unread = ?3 WHERE id = ?4",
+            "UPDATE threads SET status = ?1, status_at = ?2, unread = ?3, \
+             updated_at = CASE WHEN ?1 IN ('waiting', 'done', 'failed', 'interrupted') \
+             OR (?1 = 'stopped' AND status = 'working') THEN ?2 ELSE updated_at END WHERE id = ?4",
             params![status, now(), unread, id],
         )?;
         Ok(())
@@ -550,8 +575,9 @@ impl Db {
 
     pub fn settle(&self, id: &str) -> Result<()> {
         self.0.execute(
-            "UPDATE threads SET lifecycle = 'settled', snooze_until = NULL, unread = 0 WHERE id = ?",
-            [id],
+            "UPDATE threads SET lifecycle = 'settled', snooze_until = NULL, unread = 0, \
+             updated_at = ? WHERE id = ?",
+            params![now(), id],
         )?;
         Ok(())
     }
@@ -567,8 +593,9 @@ impl Db {
 
     pub fn activate(&self, id: &str) -> Result<()> {
         self.0.execute(
-            "UPDATE threads SET lifecycle = 'active', snooze_until = NULL WHERE id = ?",
-            [id],
+            "UPDATE threads SET lifecycle = 'active', snooze_until = NULL, updated_at = ? \
+             WHERE id = ?",
+            params![now(), id],
         )?;
         Ok(())
     }
@@ -576,8 +603,9 @@ impl Db {
     /// Wake snoozed threads whose time is up, or that came to need the user since.
     pub fn wake(&self, now: i64) -> Result<usize> {
         Ok(self.0.execute(
-            "UPDATE threads SET lifecycle = 'active', snooze_until = NULL WHERE lifecycle = 'snoozed' \
-             AND (snooze_until <= ? OR unread OR (status = 'waiting' AND status_at > snoozed_at))",
+            "UPDATE threads SET lifecycle = 'active', snooze_until = NULL, updated_at = ?1 \
+             WHERE lifecycle = 'snoozed' \
+             AND (snooze_until <= ?1 OR unread OR (status = 'waiting' AND status_at > snoozed_at))",
             [now],
         )?)
     }

@@ -214,6 +214,12 @@ fn in_order(screen: &str, texts: &[&str]) -> bool {
     at.iter().all(Option::is_some) && at.is_sorted()
 }
 
+/// Whether the thread is listed with this project below its name.
+fn in_project(screen: &str, thread: &str, project: &str) -> bool {
+    let mut lines = screen.lines().skip_while(|l| !l.contains(thread));
+    lines.nth(1).is_some_and(|l| l.trim() == project)
+}
+
 // Starting and stopping
 
 #[test]
@@ -369,14 +375,63 @@ fn threads_that_need_you_come_first_and_ring() {
     t.begin("wait busy");
     t.begin("ask me");
     t.wait("order", |left, _| {
-        in_order(left, &["! ask me", "wait busy", "○ idle"])
+        in_order(left, &["! ask me", "○ idle", "Working", "wait busy"])
     });
-    t.keys(&["G"]);
+    t.keys(&["j"]);
     t.agent_says("Press enter to resume");
     t.keys(&["Tab"]);
     t.agent_says("allow?");
     let bell = t.run(&["display", "-p", "-t", "main:0", "#{window_bell_flag}"]);
     assert_eq!(bell, "1");
+}
+
+#[test]
+fn a_thread_goes_to_the_top_when_it_comes_back() {
+    let t = Tmux::start();
+    // Times are in whole seconds.
+    let next_second = || std::thread::sleep(Duration::from_millis(1100));
+    t.begin("wait alpha");
+    t.keys(&["N"]);
+    t.sees("No project ");
+    t.type_text("beta");
+    t.keys(&["Enter"]);
+    t.agent_says("did beta");
+    t.wait("alpha below", |left, _| {
+        in_order(left, &["✓ beta", "Working", "wait alpha"])
+            && in_project(left, "beta", "No project")
+            && in_project(left, "wait alpha", "repo")
+    });
+    next_second();
+    t.write("go", b"");
+    t.wait("alpha on top", |left, _| {
+        in_order(left, &["✓ wait alpha", "✓ beta"]) && !left.contains("Working")
+    });
+
+    // Stopping and resuming leave it in its place, and a prompt doesn't.
+    next_second();
+    t.keys(&["x"]);
+    t.sees("○ beta");
+    t.keys(&["Enter"]);
+    t.wait("beta in its place", |left, _| {
+        in_order(left, &["✓ wait alpha", "● beta"])
+    });
+    t.tell("more");
+    t.wait("beta on top", |left, _| {
+        in_order(left, &["✓ beta", "✓ wait alpha"])
+    });
+
+    // So does coming back from being settled.
+    t.keys(&["G", "s"]);
+    t.sees("1 settled");
+    t.keys(&["v"]);
+    t.wait("alpha settled", |left, _| {
+        in_order(left, &["✓ beta", "Settled", "· wait alpha"])
+    });
+    next_second();
+    t.keys(&["G", "s"]);
+    t.wait("alpha on top again", |left, _| {
+        in_order(left, &["wait alpha", "✓ beta"]) && !left.contains("Settled")
+    });
 }
 
 #[test]
@@ -596,8 +651,8 @@ fn a_thread_without_a_project_from_start_to_delete() {
     t.type_text("write one");
     t.keys(&["Enter"]);
     t.agent_says("did write one");
-    t.wait("group", |left, _| {
-        in_order(left, &["No project", "✓ write one"])
+    t.wait("its place", |left, _| {
+        in_project(left, "✓ write one", "No project")
     });
     let scratch = t.path("home/scratch");
     let folders = || -> Vec<_> {
@@ -635,7 +690,7 @@ fn a_thread_without_a_project_from_start_to_delete() {
 }
 
 #[test]
-fn threads_without_a_project_come_after_the_projects() {
+fn projects_without_threads_come_last() {
     let t = Tmux::start();
     t.misses("No project");
     t.keys(&["N"]);
@@ -644,13 +699,13 @@ fn threads_without_a_project_come_after_the_projects() {
     t.keys(&["Enter"]);
     t.agent_says("did alpha");
     t.wait("order", |left, _| {
-        in_order(left, &[" repo", "No project", "✓ alpha"])
+        in_order(left, &["✓ alpha", "Projects without open threads", " repo"])
     });
     // The empty project can still be selected, and a new thread goes there.
-    t.keys(&["g"]);
+    t.keys(&["G"]);
     t.thread("beta");
-    t.wait("order", |left, _| {
-        in_order(left, &[" repo", "✓ beta", "No project", "✓ alpha"])
+    t.wait("project", |left, _| {
+        in_project(left, "✓ beta", "repo") && !left.contains("Projects without")
     });
     // In the form, the choice wraps around to it.
     t.keys(&["n"]);
@@ -708,13 +763,9 @@ fn an_agent_starts_a_thread_in_another_project() {
     t.sees("✓ alpha");
     // Its own project, unless it names another.
     t.tell("run ao new beta");
-    t.wait("beta", |left, _| {
-        in_order(left, &[" repo", "No project", "✓ beta"])
-    });
+    t.wait("beta", |left, _| in_project(left, "✓ beta", "No project"));
     t.tell("run ao new --project repo gamma");
-    t.wait("gamma", |left, _| {
-        in_order(left, &[" repo", "✓ gamma", "No project"])
-    });
+    t.wait("gamma", |left, _| in_project(left, "✓ gamma", "repo"));
     t.tell("run ao new --project nope delta");
     t.agent_says("there is no project nope, only: No project, repo");
     t.misses("delta");

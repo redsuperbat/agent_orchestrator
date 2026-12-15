@@ -1,6 +1,6 @@
 # agent_orchestrator
 
-`ao` runs many Claude Code threads side by side in tmux. The sidebar lists your threads by project, and the selected one's real Claude Code session runs beside it. Threads outlast their agent: quit, reboot, and resume them later.
+`ao` runs many Claude Code threads side by side in tmux. The sidebar lists the threads of all your projects, those that need you first, and the selected one's real Claude Code session runs beside it. Threads outlast their agent: quit, reboot, and resume them later.
 
 ## Install
 
@@ -39,9 +39,21 @@ Run `ao` inside tmux. Press `a` to add a project, then `n` to start a thread. Fo
 
 To get back from the agent to the sidebar, use your tmux keys for moving between panes. Or run `ao` in any other pane: there is only one sidebar, and a second `ao` takes you to it.
 
+### Order
+
+The list works like an inbox. From top to bottom:
+
+1. Threads that wait for you: a permission, a question, or a dialog at startup.
+2. Threads where it is your turn. One goes to the top when its agent finishes, fails or is interrupted, and when you wake it or undo settling it.
+3. **Working**, by your latest prompt.
+4. **Snoozed**, the next to wake first, and **Settled**, the latest first. `v` shows these.
+5. Projects without open threads.
+
+Stopping or resuming an idle agent doesn't move its thread. The time on the right is since the thread last came back to you, or since your prompt while the agent works.
+
 ### Names
 
-A thread starts out named after its first prompt. Claude then keeps the name in step with the work: it gives a new one 20 seconds into each turn and when the turn ends, and none while nothing happens. A spinner replaces the thread's age meanwhile.
+A thread starts out named after its first prompt. Claude then keeps the name in step with the work: it gives a new one 20 seconds into each turn and when the turn ends, and none while nothing happens. A spinner replaces the thread's time meanwhile.
 
 A name you type with `E` stays until you press `R`, which also turns automatic naming back on for that thread.
 
@@ -49,7 +61,7 @@ Each naming is a separate `claude -p` call on Haiku that reads a copy of the con
 
 ### Threads without a project
 
-Each one gets an empty folder of its own, in `~/.local/share/agent_orchestrator/scratch/`. They are listed last, under "No project". The folder isn't a git repository, so there are no worktrees or diffs unless the agent runs `git init` in it. Deleting the thread deletes the folder; if there is anything in it, you are shown what and have to type `delete`.
+Each one gets an empty folder of its own, in `~/.local/share/agent_orchestrator/scratch/`. They say "No project" in the list. The folder isn't a git repository, so there are no worktrees or diffs unless the agent runs `git init` in it. Deleting the thread deletes the folder; if there is anything in it, you are shown what and have to type `delete`.
 
 ### Threads started by agents
 

@@ -4,7 +4,7 @@ mod diff;
 
 use crate::{
     app::{App, Delete, Field, Form, Import, Load, Modal, Row, snooze_options},
-    db::{self, Lifecycle, Status, Thread},
+    db::{self, Group, Lifecycle, Status, Thread},
 };
 use ratatui::{
     Frame,
@@ -88,39 +88,33 @@ fn draw_list(f: &mut Frame, app: &App, area: Rect) {
         return;
     }
     let now = db::now();
+    let width = area.width as usize;
     let mut lines: Vec<Line> = Vec::new();
     let mut selected = 0;
+    let mut above = None;
     for r in &rows {
-        if app.is_selected(*r) {
-            selected = lines.len();
+        let heading = heading(app, *r, now);
+        if let Some(text) = heading.filter(|_| heading != above) {
+            if !lines.is_empty() {
+                lines.push(Line::default());
+            }
+            lines.push(Line::from(format!(" {text}")).fg(DIM));
         }
-        let width = area.width as usize;
-        let line = match *r {
+        above = heading;
+        let row = match *r {
             Row::Project(i) => {
-                if !lines.is_empty() {
-                    lines.push(Line::default());
-                    selected += usize::from(app.is_selected(*r));
-                }
-                Line::from(format!(" {}", shorten(&app.projects[i].name, width - 1)).bold())
+                let name = shorten(&app.projects[i].name, width.saturating_sub(1));
+                vec![format!(" {name}").bold().into()]
             }
-            Row::Thread(i) => {
-                let t = &app.threads[i];
-                let (deleting, naming) = (&app.deleting, &app.naming);
-                thread_line(
-                    t,
-                    deleting.contains(&t.id),
-                    naming.contains(&t.id),
-                    now,
-                    width,
-                )
-            }
+            Row::Thread(i) => thread_lines(app, &app.threads[i], now, width),
         };
         let style = if app.is_selected(*r) {
+            selected = lines.len();
             Style::new().bg(SELECTED)
         } else {
             Style::new()
         };
-        lines.push(line.style(style));
+        lines.extend(row.into_iter().map(|line| line.style(style)));
     }
     let hidden = |l| app.threads.iter().filter(|t| t.lifecycle == l).count();
     let (snoozed, settled) = (hidden(Lifecycle::Snoozed), hidden(Lifecycle::Settled));
@@ -130,7 +124,7 @@ fn draw_list(f: &mut Frame, app: &App, area: Rect) {
     }
     // Keep the selected line on screen, with a little below it.
     let height = area.height as usize;
-    let top = (selected + 3)
+    let top = (selected + 4)
         .min(lines.len())
         .saturating_sub(height)
         .min(selected);
@@ -143,19 +137,33 @@ fn draw_list(f: &mut Frame, app: &App, area: Rect) {
     }
 }
 
-fn thread_line(t: &Thread, deleting: bool, naming: bool, now: i64, width: usize) -> Line<'static> {
+/// What the part of the list with this row is called. The user's turn needs no name.
+fn heading(app: &App, row: Row, now: i64) -> Option<&'static str> {
+    match row {
+        Row::Project(_) => Some("Projects without open threads"),
+        Row::Thread(i) => match app.threads[i].group(now) {
+            Group::Blocked | Group::YourTurn => None,
+            Group::Working => Some("Working"),
+            Group::Snoozed => Some("Snoozed"),
+            Group::Settled => Some("Settled"),
+        },
+    }
+}
+
+/// The thread's name, and below it where it works.
+fn thread_lines(app: &App, t: &Thread, now: i64, width: usize) -> Vec<Line<'static>> {
     let (icon, color) = match t.lifecycle {
-        _ if deleting => ("✕", Color::Red),
+        _ if app.deleting.contains(&t.id) => ("✕", Color::Red),
         Lifecycle::Settled => ("·", DIM),
         Lifecycle::Snoozed => ("z", Color::Magenta),
         Lifecycle::Active => icon(t, now),
     };
-    let age = if naming {
+    let age = if app.naming.contains(&t.id) {
         spinner().into()
     } else {
-        ago(now - t.status_at)
+        ago(now - t.updated_at)
     };
-    let room = width.saturating_sub(title_width(&age) + 6);
+    let room = width.saturating_sub(title_width(&age) + 5);
     let title = shorten(&t.title, room);
     let pad = room.saturating_sub(title_width(&title));
     let mut style = Style::new();
@@ -164,15 +172,21 @@ fn thread_line(t: &Thread, deleting: bool, naming: bool, now: i64, width: usize)
     } else if t.status == Status::Stopped || t.lifecycle != Lifecycle::Active {
         style = style.fg(DIM);
     }
-    vec![
-        Span::raw("  "),
+    let name = vec![
+        Span::raw(" "),
         icon.fg(color),
         " ".into(),
         Span::styled(title, style),
         " ".repeat(pad + 1).into(),
         age.fg(DIM),
-    ]
-    .into()
+    ];
+    let project = app.projects.iter().find(|p| p.id == t.project_id);
+    let mut place = project.map(|p| p.name.clone()).unwrap_or_default();
+    if let Some(branch) = &t.branch {
+        place += &format!(" · {branch}");
+    }
+    let place = format!("   {}", shorten(&place, width.saturating_sub(4)));
+    vec![name.into(), place.fg(DIM).into()]
 }
 
 fn icon(t: &Thread, now: i64) -> (&'static str, Color) {
