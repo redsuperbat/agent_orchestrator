@@ -32,12 +32,39 @@ event() {
         -e "s|\"source\":\"startup\"|\"source\":\"$source\"|" \
         -e "s|\"prompt\":\"[^\"]*\"|\"prompt\":\"$2\"|" \
         -e "s|\"last_assistant_message\":\"[^\"]*\"|\"last_assistant_message\":\"$3\"|" \
+        -e "s|\"background_tasks\":\[\]|\"background_tasks\":[$tasks]|" \
+        -e "s|\"session_crons\":\[\]|\"session_crons\":[$crons]|" \
         -e "s|^{|{$4|" | sh -c "$hook"
+}
+
+# news SUMMARY: a background task starts a turn.
+news() {
+    event UserPromptSubmit "<task-notification>\\\\n<task-id>b1</task-id>\\\\n<summary>$1</summary>\\\\n</task-notification>"
+    echo "heard $1"
+    event Stop "" "answer to $1"
 }
 
 turn() {
     event UserPromptSubmit "$1"
     case $1 in
+    monitor*)
+        tasks='{"id":"b1","type":"monitor","status":"running","description":"build"}'
+        event Stop "" "watching"
+        until [ -e tick ]; do sleep 0.1; done
+        news "Build started"
+        until [ -e go ]; do sleep 0.1; done
+        tasks=
+        news "Build ended"
+        return
+        ;;
+    later*)
+        crons='{"id":"c1","schedule":"0 9 * * *","recurring":false,"prompt":"look again"}'
+        event Stop "" "will look again"
+        until [ -e go ]; do sleep 0.1; done
+        crons=
+        turn "look again"
+        return
+        ;;
     ask*)
         event PermissionRequest
         printf 'allow? '

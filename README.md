@@ -45,7 +45,7 @@ The list works like an inbox. From top to bottom:
 
 1. Threads that wait for you: a permission, a question, or a dialog at startup.
 2. Threads where it is your turn. One goes to the top when its agent finishes, fails or is interrupted, and when you wake it or undo settling it.
-3. **Working**, by your latest prompt.
+3. **Working**, by your latest prompt. Threads whose agent waits for something in the background stay here too, until a turn ends with nothing left to wait for.
 4. **Snoozed**, the next to wake first, and **Settled**, the latest first. `v` shows these.
 5. Projects without open threads.
 
@@ -98,10 +98,11 @@ Sessions are left out when they are a thread already, never got a prompt, ran fr
 | `!` | Waiting for you: a permission, a question, or a dialog at startup |
 | `✓` | Done; green until you have seen it |
 | spinner | Working |
+| `◷` | The turn is over, but a command, monitor, subagent or scheduled prompt will start another |
 | `⊘` / `✕` | Interrupted / failed |
 | `●` / `○` | Ready for a prompt / stopped |
 
-After you approve a command, its thread shows `!` until that command finishes: Claude doesn't report the approval itself.
+After you approve a command, its thread shows `!` until that command finishes: Claude doesn't report the approval itself. Nor does it report that you stopped a background task by hand, so `◷` stays until the next turn.
 
 ## Config
 

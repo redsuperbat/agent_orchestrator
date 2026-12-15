@@ -435,6 +435,49 @@ fn a_thread_goes_to_the_top_when_it_comes_back() {
 }
 
 #[test]
+fn a_thread_waits_for_its_background_work_out_of_the_way() {
+    let t = Tmux::start();
+    t.begin("monitor alpha");
+    t.sees("◷ monitor alpha");
+    // News that isn't the last leaves it there.
+    t.write("tick", b"");
+    t.agent_says("heard Build started");
+    t.sees("◷ monitor alpha");
+    t.keys(&["s"]);
+    t.sees("still busy");
+    let bell = || t.run(&["display", "-p", "-t", "main:0", "#{window_bell_flag}"]);
+    assert_eq!(bell(), "0");
+    t.thread("beta");
+    t.wait("alpha below", |left, _| {
+        in_order(left, &["✓ beta", "Working", "◷ monitor alpha"])
+    });
+
+    std::thread::sleep(Duration::from_millis(1100));
+    t.write("go", b"");
+    t.wait("alpha on top", |left, _| {
+        in_order(left, &["✓ monitor alpha", "✓ beta"]) && !left.contains("Working")
+    });
+
+    // What woke it is told in a few words.
+    t.keys(&["g", "x"]);
+    t.wait("the news", |_, right| {
+        in_order(right, &["You", "Build ended", "answer to Build ended"])
+            && !right.contains("<task-notification>")
+    });
+}
+
+#[test]
+fn a_thread_waits_for_its_scheduled_prompt() {
+    let t = Tmux::start();
+    t.begin("later alpha");
+    t.wait("alpha waiting", |left, _| {
+        in_order(left, &["Working", "◷ later alpha"])
+    });
+    t.write("go", b"");
+    t.sees("✓ later alpha");
+}
+
+#[test]
 fn the_hook_is_silent_whatever_it_gets() {
     let dir = tempfile::tempdir().unwrap();
     for thread in [None, Some("unknown")] {

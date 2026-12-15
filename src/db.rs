@@ -75,6 +75,8 @@ text_enum!(
         Starting => "starting",
         Ready => "ready",
         Working => "working",
+        // The turn is over, but something in the background will start another.
+        Background => "background",
         Waiting => "waiting",
         Done => "done",
         Interrupted => "interrupted",
@@ -160,7 +162,7 @@ impl Thread {
             _ if self.lifecycle == Lifecycle::Snoozed => Group::Snoozed,
             Status::Waiting => Group::Blocked,
             Status::Starting if self.needs_you(now) => Group::Blocked,
-            Status::Working => Group::Working,
+            Status::Working | Status::Background => Group::Working,
             // Without a prompt it will be the user's turn right away.
             Status::Starting if self.initial_prompt.is_some() => Group::Working,
             _ => Group::YourTurn,
@@ -540,7 +542,8 @@ impl Db {
     pub fn stopped(&self, id: &str) -> Result<()> {
         self.0.execute(
             "UPDATE threads SET pane_id = NULL, status = 'stopped', status_at = ?1, \
-             updated_at = CASE status WHEN 'working' THEN ?1 ELSE updated_at END WHERE id = ?2",
+             updated_at = CASE WHEN status IN ('working', 'background') THEN ?1 \
+             ELSE updated_at END WHERE id = ?2",
             params![now(), id],
         )?;
         Ok(())
@@ -559,7 +562,8 @@ impl Db {
         self.0.execute(
             "UPDATE threads SET status = ?1, status_at = ?2, unread = ?3, \
              updated_at = CASE WHEN ?1 IN ('waiting', 'done', 'failed', 'interrupted') \
-             OR (?1 = 'stopped' AND status = 'working') THEN ?2 ELSE updated_at END WHERE id = ?4",
+             OR (?1 = 'stopped' AND status IN ('working', 'background')) THEN ?2 \
+             ELSE updated_at END WHERE id = ?4",
             params![status, now(), unread, id],
         )?;
         Ok(())
@@ -626,7 +630,13 @@ impl Db {
     // Turns
 
     /// A prompt was sent: the session can be resumed from now on.
-    pub fn start_turn(&self, t: &Thread, session_id: &str, prompt: &str) -> Result<i64> {
+    pub fn start_turn(
+        &self,
+        t: &Thread,
+        session_id: &str,
+        prompt: &str,
+        by_user: bool,
+    ) -> Result<i64> {
         let now = now();
         let title = (!t.title_custom)
             .then(|| title_from(prompt))
@@ -634,8 +644,9 @@ impl Db {
             .filter(|_| self.turn_count(&t.id).is_ok_and(|n| n == 0));
         self.0.execute(
             "UPDATE threads SET session_id = ?1, initial_prompt = NULL, status = 'working', \
-             status_at = ?2, updated_at = ?2, unread = 0, title = coalesce(?3, title) WHERE id = ?4",
-            params![session_id, now, title, t.id],
+             status_at = ?2, updated_at = iif(?5, ?2, updated_at), unread = 0, \
+             title = coalesce(?3, title) WHERE id = ?4",
+            params![session_id, now, title, t.id, by_user],
         )?;
         self.0.execute(
             "INSERT INTO turns (thread_id, prompt, started_at) VALUES (?, ?, ?)",

@@ -194,6 +194,7 @@ fn icon(t: &Thread, now: i64) -> (&'static str, Color) {
         Status::Waiting => ("!", Color::Yellow),
         Status::Starting if t.needs_you(now) => ("!", Color::Yellow),
         Status::Working | Status::Starting => (spinner(), Color::Blue),
+        Status::Background => ("◷", Color::Blue),
         Status::Done if t.unread => ("✓", Color::Green),
         Status::Done => ("✓", DIM),
         Status::Failed => ("✕", Color::Red),

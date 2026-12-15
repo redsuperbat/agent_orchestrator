@@ -122,6 +122,11 @@ pub struct Event {
     pub reason: String,
     pub notification_type: String,
     pub last_assistant_message: Option<String>,
+    /// What still runs when a turn ends: commands, monitors, subagents. Each starts a turn when
+    /// it has news.
+    pub background_tasks: Vec<Value>,
+    /// Prompts that Claude will send itself later.
+    pub session_crons: Vec<Value>,
     /// Set when a subagent caused the event.
     pub agent_id: Option<String>,
 }
@@ -143,6 +148,9 @@ impl Event {
             // Compacting happens in the middle of a turn.
             "SessionStart" if self.source != "compact" => Status::Ready,
             "UserPromptSubmit" => Status::Working,
+            "Stop" if !self.background_tasks.is_empty() || !self.session_crons.is_empty() => {
+                Status::Background
+            }
             "Stop" => Status::Done,
             "StopFailure" => Status::Failed,
             "Interrupt" => Status::Interrupted,
@@ -151,6 +159,13 @@ impl Event {
         };
         (new != current).then_some(new)
     }
+}
+
+/// What a background task had to say, when that started the turn instead of the user.
+pub fn task_news(prompt: &str) -> Option<&str> {
+    let news = prompt.trim_start().strip_prefix("<task-notification>")?;
+    let summary = news.split_once("<summary>")?.1.split_once("</summary>")?.0;
+    Some(summary.trim())
 }
 
 /// A prompt as the user wrote it: Claude puts tags around pasted text.

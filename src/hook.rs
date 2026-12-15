@@ -48,8 +48,13 @@ fn try_run() -> Result<()> {
 fn apply(db: &Db, t: &Thread, event: &Event) -> Result<()> {
     // The status is saved before the snapshot, which can take a moment.
     if event.hook_event_name == "UserPromptSubmit" && event.agent_id.is_none() {
-        let prompt = claude::without_tags(&event.prompt);
-        let turn = db.start_turn(t, &event.session_id, &prompt)?;
+        let turn = match claude::task_news(&event.prompt) {
+            Some(news) => db.start_turn(t, &event.session_id, news, false)?,
+            None => {
+                let prompt = claude::without_tags(&event.prompt);
+                db.start_turn(t, &event.session_id, &prompt, true)?
+            }
+        };
         if let Some(tree) = git::snapshot(&t.cwd) {
             git::keep(&t.cwd, &t.id, turn, "start", &tree);
             db.set_start_tree(turn, &tree)?;
@@ -65,15 +70,20 @@ fn apply(db: &Db, t: &Thread, event: &Event) -> Result<()> {
         _ => false,
     };
     db.set_status(&t.id, status, unread)?;
+    // The turn itself is done, whatever still runs in the background.
+    let outcome = match status {
+        Status::Background => Status::Done,
+        status => status,
+    };
     if matches!(
-        status,
+        outcome,
         Status::Done | Status::Failed | Status::Interrupted | Status::Stopped
     ) {
         let message = event.last_assistant_message.as_deref();
-        let turn = db.end_turn(&t.id, status, message)?;
+        let turn = db.end_turn(&t.id, outcome, message)?;
         // Interrupts and exits allow little time; their diff falls back to what comes next.
         if let Some(turn) = turn
-            && matches!(status, Status::Done | Status::Failed)
+            && matches!(outcome, Status::Done | Status::Failed)
             && let Some(tree) = git::snapshot(&t.cwd)
         {
             git::keep(&t.cwd, &t.id, turn, "end", &tree);

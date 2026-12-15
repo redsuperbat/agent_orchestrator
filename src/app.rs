@@ -766,7 +766,7 @@ impl App {
         }
         if matches!(
             t.status,
-            Status::Working | Status::Waiting | Status::Starting
+            Status::Working | Status::Background | Status::Waiting | Status::Starting
         ) {
             bail!("the agent is still busy: stop it with x first");
         }
