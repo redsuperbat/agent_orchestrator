@@ -50,6 +50,18 @@ Each naming is a separate `claude -p` call on Haiku that reads a copy of the con
 
 Each one gets an empty folder of its own, in `~/.local/share/agent_orchestrator/scratch/`. They are listed last, under "No project". The folder isn't a git repository, so there are no worktrees or diffs unless the agent runs `git init` in it. Deleting the thread deletes the folder; if there is anything in it, you are shown what and have to type `delete`.
 
+### Threads started by agents
+
+Ask an agent for a new thread and it runs `ao new`; every agent is told about this command when its session starts. The new thread works in the background, and the one you are looking at stays selected. You can run it in your own shell too, inside the same tmux server:
+
+```sh
+ao new "Fix the flaky login test"
+ao new --worktree "Try the other parser"           # --branch and --base to choose those
+ao new --project app "Update the API client"       # a name or a folder
+```
+
+It starts in the project of the thread that ran it, or else of the folder you are in, and in that thread's permission mode, or else the configured one. The new agent sees only its prompt, not the conversation it came from.
+
 ### Importing
 
 `i` lists the Claude Code sessions started in the project's folder, below it, or in one of its git worktrees. The one you pick becomes a stopped thread with its earlier prompts; `enter` resumes it, in the permission mode it last had. Close the session elsewhere first, or two agents will write to the same conversation.

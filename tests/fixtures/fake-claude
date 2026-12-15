@@ -50,6 +50,7 @@ turn() {
         echo "interrupted"
         return
         ;;
+    run*) sh -c "${1#run }" ;;
     write*) echo "$1" >>written.txt ;;
     esac
     echo "did $1"

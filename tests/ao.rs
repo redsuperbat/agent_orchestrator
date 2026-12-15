@@ -623,6 +623,83 @@ fn threads_without_a_project_come_after_the_projects() {
     t.keys(&["Escape"]);
 }
 
+// Threads started with `ao new`
+
+#[test]
+fn an_agent_starts_a_thread_in_the_background() {
+    let t = Tmux::start();
+    t.keys(&["n"]);
+    t.sees("New thread");
+    t.type_text("alpha");
+    t.keys(&["Tab", "Tab", "Right"]);
+    t.sees("auto: asks about risky actions");
+    t.keys(&["Enter"]);
+    t.sees("✓ alpha");
+    t.tell("run ao new 'write beta'");
+    t.agent_says("Started \"write beta\"");
+    t.sees("✓ write beta");
+    // The one that started it is still shown.
+    t.agent_says("did alpha");
+    assert!(Path::new(&t.path("repo/written.txt")).exists());
+    t.keys(&["g"]);
+    t.agent_says("did write beta");
+    // It asks as much as the one that started it.
+    t.agent_says("mode auto");
+}
+
+#[test]
+fn an_agent_starts_a_thread_in_a_worktree() {
+    let t = Tmux::start();
+    t.thread("alpha");
+    t.tell("run ao new --worktree --branch side --base main 'write beta'");
+    t.agent_says("on the new branch side, from main");
+    t.sees("✓ write beta");
+    assert!(Path::new(&t.path("repo__worktrees/side/setup.txt")).exists());
+    assert!(Path::new(&t.path("repo__worktrees/side/written.txt")).exists());
+    t.tell("run ao new --worktree --branch side gamma");
+    t.agent_says("branch side already exists");
+    t.misses("gamma");
+}
+
+#[test]
+fn an_agent_starts_a_thread_in_another_project() {
+    let t = Tmux::start();
+    t.keys(&["N"]);
+    t.sees("No project ");
+    t.type_text("alpha");
+    t.keys(&["Enter"]);
+    t.sees("✓ alpha");
+    // Its own project, unless it names another.
+    t.tell("run ao new beta");
+    t.wait("beta", |left, _| {
+        in_order(left, &[" repo", "No project", "✓ beta"])
+    });
+    t.tell("run ao new --project repo gamma");
+    t.wait("gamma", |left, _| {
+        in_order(left, &[" repo", "✓ gamma", "No project"])
+    });
+    t.tell("run ao new --project nope delta");
+    t.agent_says("there is no project nope, only: No project, repo");
+    t.misses("delta");
+}
+
+#[test]
+fn a_shell_starts_a_thread_in_the_folders_project() {
+    let t = Tmux::start();
+    t.keys(&["q"]);
+    t.wait("sidebar gone", |_, _| t.panes() == 1);
+    t.keys(&["mkdir sub; cd sub; clear", "Enter"]);
+    t.keys(&[AO, " new 'write alpha'", "Enter"]);
+    t.sees("Started \"write alpha\"");
+    t.keys(&["cd /; clear", "Enter"]);
+    t.keys(&[AO, " new beta", "Enter"]);
+    t.sees("this folder is in no project");
+    // The sidebar finds it running.
+    t.open();
+    t.sees("✓ write alpha");
+    t.agent_says("fake startup");
+}
+
 // Importing
 
 const PROMPT: &str = r#"{"type":"user","cwd":"CWD","entrypoint":"cli","origin":{"kind":"human"},"timestamp":"2026-12-01T10:00:00.000Z","message":{"role":"user","content":"mend the fence"}}"#;

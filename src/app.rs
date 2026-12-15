@@ -3,9 +3,10 @@
 use crate::{
     claude,
     config::{self, Config},
-    db::{self, Db, Lifecycle, Mode, NewThread, Project, Status, Thread, Turn},
+    db::{self, Db, Lifecycle, Mode, Project, Status, Thread, Turn},
     diff::{self, Comment, Source},
     git,
+    new::{self, New, Worktree},
     session::{self, Session},
     tmux::Screen,
     ui,
@@ -122,7 +123,7 @@ impl Form {
     fn set_project(&mut self, index: usize, projects: &[Project]) {
         self.project = index;
         let path = &projects[index].path;
-        let base = git::toplevel(path).map(|_| git::branch(path).unwrap_or("HEAD".into()));
+        let base = git::toplevel(path).map(|_| new::base(path));
         self.worktree = base.is_some().then(|| self.worktree.unwrap_or(false));
         self.base = input(&base.unwrap_or_default());
     }
@@ -278,9 +279,7 @@ pub struct App {
 impl App {
     pub fn new(db: Db, cfg: Config, screen: Screen) -> Result<Self> {
         let selected = db.selected()?.map(Sel::Thread);
-        let dir = config::scratch_dir();
-        std::fs::create_dir_all(&dir)?;
-        let scratch = db.add_project("No project", &dir.canonicalize()?.to_string_lossy())?;
+        let scratch = new::scratch_project(&db)?;
         let mut app = Self {
             db,
             cfg,
@@ -376,9 +375,11 @@ impl App {
 
     /// Compare with tmux, which knows what really runs, then show the result.
     fn poll(&mut self) -> Result<()> {
+        // Read before the panes: `ao new` can start an agent in between, which would look gone.
+        let threads = self.db.threads()?;
         let (panes, viewed) = self.screen.poll()?;
         self.viewed = viewed;
-        for t in self.db.threads()? {
+        for t in threads {
             let pane = panes.iter().find(|p| p.thread.as_ref() == Some(&t.id));
             match (&t.pane_id, pane) {
                 (Some(_), Some(p)) if p.dead => {
@@ -732,20 +733,7 @@ impl App {
     }
 
     fn launch(&mut self, t: &Thread) -> Result<()> {
-        let project = self.db.project_of(&t.id)?;
-        // A new worktree doesn't exist yet.
-        let cwd = if t.needs_setup { &project.path } else { &t.cwd };
-        if !Path::new(cwd).is_dir() {
-            bail!("{cwd} no longer exists");
-        }
-        self.db.launching(&t.id)?;
-        match self.screen.start(&t.id, &t.title, cwd) {
-            Ok(pane) => self.db.set_pane(&t.id, &pane)?,
-            Err(e) => {
-                self.db.stopped(&t.id)?;
-                return Err(e);
-            }
-        }
+        new::launch(&self.db, t, &self.screen.agent_size()?)?;
         self.selected = Some(Sel::Thread(t.id.clone()));
         self.refresh()
     }
@@ -988,46 +976,22 @@ impl App {
             return Ok(());
         };
         let project = &self.projects[form.project];
-        let prompt = form.prompt.lines().join("\n").trim().to_string();
-        let title = db::title_from(&prompt);
-        let (mut cwd, mut branch, mut base) = (project.path.clone(), None, None);
-        if form.worktree == Some(true) {
-            let top = git::toplevel(&project.path)
-                .ok_or_else(|| eyre!("{} is not in a git repository", project.path))?;
-            let name = Some(text(&form.branch))
-                .filter(|b| !b.is_empty())
-                .or_else(|| title.as_deref().and_then(slug))
-                .unwrap_or_else(|| format!("thread-{}", &uuid::Uuid::new_v4().to_string()[..4]));
-            let from = text(&form.base);
-            git::check_worktree(&top, &name, &from)?;
-            cwd = git::worktree_path(&top, &name);
-            (branch, base) = (Some(name), Some(from));
-        } else if project.id == self.scratch {
-            let name = title.as_deref().and_then(slug);
-            let name = name.as_deref().unwrap_or("thread");
-            let id = &uuid::Uuid::new_v4().to_string()[..4];
-            cwd = format!("{}/{name}-{id}", project.path);
-            std::fs::create_dir(&cwd).wrap_err_with(|| format!("creating {cwd}"))?;
-        }
-        let id = self.db.add_thread(&NewThread {
-            project_id: project.id,
-            title: title
-                .as_deref()
-                .or(branch.as_deref())
-                .unwrap_or("new thread"),
-            mode: form.mode,
-            cwd: &cwd,
-            branch: branch.as_deref(),
-            base_ref: base.as_deref(),
-            owns_worktree: branch.is_some(),
-            prompt: (!prompt.is_empty()).then_some(prompt.as_str()),
-        })?;
+        let (branch, base) = (text(&form.branch), text(&form.base));
+        let t = new::create(
+            &self.db,
+            &New {
+                project,
+                scratch: project.id == self.scratch,
+                mode: form.mode,
+                prompt: form.prompt.lines().join("\n").trim(),
+                worktree: (form.worktree == Some(true)).then_some(Worktree {
+                    branch: Some(branch.as_str()).filter(|b| !b.is_empty()),
+                    base: &base,
+                }),
+            },
+        )?;
         self.close_modal()?;
-        let t = self
-            .db
-            .thread(&id)?
-            .ok_or_else(|| eyre!("the thread is gone"))?;
-        self.selected = Some(Sel::Thread(id));
+        self.selected = Some(Sel::Thread(t.id.clone()));
         self.launch(&t)?;
         self.screen.focus_agent()
     }
@@ -1458,16 +1422,4 @@ fn input(text: &str) -> TextArea<'static> {
 /// A one-line field's text.
 fn text(area: &TextArea) -> String {
     area.lines().join(" ").trim().to_string()
-}
-
-/// A branch name from a title: its first few words.
-fn slug(title: &str) -> Option<String> {
-    let words: Vec<String> = title
-        .to_lowercase()
-        .split(|c: char| !c.is_ascii_alphanumeric())
-        .filter(|w| !w.is_empty())
-        .take(5)
-        .map(String::from)
-        .collect();
-    (!words.is_empty()).then(|| words.join("-"))
 }

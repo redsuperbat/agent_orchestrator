@@ -95,10 +95,7 @@ pub struct Screen {
 
 impl Screen {
     pub fn open(width: u16) -> Result<Self> {
-        let sidebar = std::env::var("TMUX_PANE")
-            .ok()
-            .filter(|_| std::env::var_os("TMUX").is_some())
-            .ok_or_else(|| eyre!("ao needs tmux: start it inside a tmux session"))?;
+        let sidebar = own_pane()?;
         let ao = std::env::current_exe()?.to_string_lossy().into_owned();
         let mut screen = Self {
             sidebar,
@@ -146,61 +143,9 @@ impl Screen {
         Ok(())
     }
 
-    /// Start a thread's agent in a window of its own, and return its pane.
-    pub fn start(&self, thread: &str, name: &str, cwd: &str) -> Result<String> {
-        let id = format!("{THREAD_VAR}={thread}");
-        let env = home_env();
-        let name: String = name.chars().take(24).collect();
-        // With "=", tmux doesn't take a longer name that starts the same.
-        let target = format!("={SESSION}:");
-        // The size it will be shown at, so it does not have to redraw.
-        let beside = self.shown.as_deref().unwrap_or(&self.placeholder);
-        let size = tmux(&[
-            "display",
-            "-p",
-            "-t",
-            beside,
-            "#{pane_width}x#{pane_height}",
-        ])?;
-        let (width, height) = size.split_once('x').unwrap_or(("160", "50"));
-        let mut args = if has_session() {
-            tmux(&["set", "-t", &target, "default-size", &size])?;
-            vec!["new-window", "-d", "-t", &target]
-        } else {
-            vec![
-                "new-session",
-                "-d",
-                "-s",
-                SESSION,
-                "-x",
-                width,
-                "-y",
-                height,
-            ]
-        };
-        args.extend(["-P", "-F", "#{pane_id}", "-n", &name, "-c", cwd, "-e", &id]);
-        if let Some(env) = &env {
-            args.extend(["-e", env]);
-        }
-        args.extend([self.ao.as_str(), "run", thread]);
-        let pane = tmux(&args)?;
-        // A finished agent's pane stays until we have swapped it out, so the layout holds.
-        tmux(&[
-            "set",
-            "-p",
-            "-t",
-            &pane,
-            THREAD_TAG,
-            thread,
-            ";",
-            "set",
-            "-p",
-            "-t",
-            &pane,
-            "remain-on-exit",
-            "on",
-        ])?;
-        Ok(pane)
+    /// The size agents are shown at, so a new one does not have to redraw.
+    pub fn agent_size(&self) -> Result<String> {
+        size(self.shown.as_deref().unwrap_or(&self.placeholder))
     }
 
     /// Show this agent beside the sidebar, or the placeholder for None.
@@ -312,6 +257,73 @@ impl Screen {
         let _ = self.show(None);
         let _ = tmux(&["kill-pane", "-t", &self.placeholder]);
     }
+}
+
+/// The pane this runs in.
+fn own_pane() -> Result<String> {
+    std::env::var("TMUX_PANE")
+        .ok()
+        .filter(|_| std::env::var_os("TMUX").is_some())
+        .ok_or_else(|| eyre!("ao needs tmux: start it inside a tmux session"))
+}
+
+/// The size of the pane this runs in.
+pub fn own_size() -> Result<String> {
+    size(&own_pane()?)
+}
+
+fn size(pane: &str) -> Result<String> {
+    let format = "#{pane_width}x#{pane_height}";
+    tmux(&["display", "-p", "-t", pane, format])
+}
+
+/// Start a thread's agent in a window of its own, and return its pane.
+pub fn start(thread: &str, name: &str, cwd: &str, size: &str) -> Result<String> {
+    let id = format!("{THREAD_VAR}={thread}");
+    let env = home_env();
+    let name: String = name.chars().take(24).collect();
+    // With "=", tmux doesn't take a longer name that starts the same.
+    let target = format!("={SESSION}:");
+    let ao = std::env::current_exe()?.to_string_lossy().into_owned();
+    let (width, height) = size.split_once('x').unwrap_or(("160", "50"));
+    let mut args = if has_session() {
+        tmux(&["set", "-t", &target, "default-size", size])?;
+        vec!["new-window", "-d", "-t", &target]
+    } else {
+        vec![
+            "new-session",
+            "-d",
+            "-s",
+            SESSION,
+            "-x",
+            width,
+            "-y",
+            height,
+        ]
+    };
+    args.extend(["-P", "-F", "#{pane_id}", "-n", &name, "-c", cwd, "-e", &id]);
+    if let Some(env) = &env {
+        args.extend(["-e", env]);
+    }
+    args.extend([ao.as_str(), "run", thread]);
+    let pane = tmux(&args)?;
+    // A finished agent's pane stays until we have swapped it out, so the layout holds.
+    tmux(&[
+        "set",
+        "-p",
+        "-t",
+        &pane,
+        THREAD_TAG,
+        thread,
+        ";",
+        "set",
+        "-p",
+        "-t",
+        &pane,
+        "remain-on-exit",
+        "on",
+    ])?;
+    Ok(pane)
 }
 
 /// The agent's environment comes from the tmux server, so a custom home has to be passed on.

@@ -6,6 +6,7 @@ mod db;
 mod diff;
 mod git;
 mod hook;
+mod new;
 mod run;
 mod session;
 mod tmux;
@@ -19,18 +20,21 @@ use color_eyre::{Result, eyre::bail};
 #[command(name = "ao", version)]
 struct Cli {
     #[command(subcommand)]
-    command: Option<Internal>,
+    command: Option<Command>,
 }
 
-/// Commands ao runs itself.
+/// The hidden ones are run by ao itself.
 #[derive(Subcommand)]
-enum Internal {
+enum Command {
+    New(new::Args),
     /// Report an event from Claude (run by its hooks).
     #[command(hide = true)]
     Hook,
     /// Start a thread's agent (run in its pane).
     #[command(hide = true)]
-    Run { thread: String },
+    Run {
+        thread: String,
+    },
     /// Describe the selected thread (run beside the sidebar).
     #[command(hide = true)]
     Card,
@@ -38,20 +42,28 @@ enum Internal {
 
 fn main() -> Result<()> {
     match Cli::parse().command {
-        Some(Internal::Hook) => {
+        Some(Command::Hook) => {
             hook::run();
             Ok(())
         }
-        Some(Internal::Run { thread }) => run::run(&thread),
-        Some(Internal::Card) => card::run(),
+        Some(Command::Run { thread }) => run::run(&thread),
+        Some(Command::Card) => card::run(),
+        Some(Command::New(args)) => {
+            plain_errors()?;
+            new::run(&args)
+        }
         None => {
-            color_eyre::config::HookBuilder::default()
-                .display_env_section(false)
-                .display_location_section(false)
-                .install()?;
+            plain_errors()?;
             sidebar()
         }
     }
+}
+
+fn plain_errors() -> Result<()> {
+    color_eyre::config::HookBuilder::default()
+        .display_env_section(false)
+        .display_location_section(false)
+        .install()
 }
 
 fn sidebar() -> Result<()> {

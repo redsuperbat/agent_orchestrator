@@ -10,7 +10,7 @@ use color_eyre::{
     Result,
     eyre::{Context, bail, eyre},
 };
-use std::{path::Path, process::Command};
+use std::{ffi::OsString, path::Path, process::Command};
 
 pub fn run(id: &str) -> Result<()> {
     let db = Db::open(&config::data_dir())?;
@@ -35,12 +35,22 @@ fn start(db: &Db, t: &Thread) -> Result<()> {
     let ao = std::env::current_exe()?;
     let status = in_env(&t.cwd, &cfg.claude)
         .args(claude::args(t, &ao))
+        .env("PATH", path_with(&ao)?)
         .status()
         .wrap_err_with(|| format!("could not start {}", cfg.claude))?;
     if !status.success() {
         bail!("{} stopped with {status}", cfg.claude);
     }
     Ok(())
+}
+
+/// `PATH` with this ao first, so the agent can run it by name.
+fn path_with(ao: &Path) -> Result<OsString> {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let dir = ao.parent().map(Path::to_path_buf);
+    Ok(std::env::join_paths(
+        dir.into_iter().chain(std::env::split_paths(&path)),
+    )?)
 }
 
 fn set_up(db: &Db, cfg: &Config, t: &Thread) -> Result<()> {
