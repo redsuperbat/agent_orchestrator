@@ -14,6 +14,7 @@ mod ui;
 
 use clap::{Parser, Subcommand};
 use color_eyre::{Result, eyre::bail};
+use std::io::{Read, Write};
 
 /// Run many Claude Code threads side by side in tmux.
 #[derive(Parser)]
@@ -70,11 +71,25 @@ fn sidebar() -> Result<()> {
     let cfg = config::Config::load()?;
     let dir = config::data_dir();
     let db = db::Db::open(&dir)?;
-    // Two sidebars would pull the same agents back and forth. Released when we exit.
-    let lock = std::fs::File::create(dir.join("ui.lock"))?;
+    let here = tmux::Place::own()?;
+    // Two sidebars would pull the same agents back and forth. Released when we exit. The file says
+    // where the sidebar is, so a second ao can go there.
+    let mut lock = std::fs::File::options()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(dir.join("ui.lock"))?;
     if lock.try_lock().is_err() {
-        bail!("ao is already running in another pane");
+        let mut text = String::new();
+        lock.read_to_string(&mut text)?;
+        let Some(there) = tmux::Place::parse(&text) else {
+            bail!("ao is already running in another pane");
+        };
+        return here.go_to(&there);
     }
+    lock.set_len(0)?;
+    lock.write_all(here.to_string().as_bytes())?;
     let screen = tmux::Screen::open(cfg.sidebar_width)?;
     let mut app = app::App::new(db, cfg, screen)?;
     let result = ratatui::run(|terminal| app.run(terminal));

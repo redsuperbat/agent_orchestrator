@@ -239,15 +239,52 @@ fn config_typos_are_reported() {
 }
 
 #[test]
-fn only_one_sidebar_runs() {
+fn a_second_ao_goes_to_the_sidebar() {
     let t = Tmux::start();
+    t.thread("alpha");
     let home = format!("AO_HOME={}", t.path("home"));
-    t.run(&["new-window", "-n", "second", "-e", &home, "sh"]);
+    let active = || {
+        let format = "#{window_index}.#{pane_index}";
+        t.run(&["display", "-p", "-t", "main:", format])
+    };
+
+    // From another window, with the agent focused in the sidebar's.
+    t.run(&["select-pane", "-t", "main:0.1"]);
+    t.run(&[
+        "new-window",
+        "-t",
+        "main:",
+        "-n",
+        "second",
+        "-e",
+        &home,
+        "sh",
+    ]);
+    assert_eq!(active(), "1.0");
     t.run(&["send-keys", "-t", "main:second", AO, "Enter"]);
-    t.wait("refusal", |_, _| {
-        t.run(&["capture-pane", "-p", "-t", "main:second"])
-            .contains("already running")
-    });
+    t.wait("jump to the sidebar", |_, _| active() == "0.0");
+
+    // From another session, in a terminal that shows it.
+    t.run(&["new-session", "-d", "-s", "other", "-e", &home, "sh"]);
+    let attach = format!("env -u TMUX tmux -S {} attach -t other", t.path("tmux"));
+    t.run(&["new-session", "-d", "-s", "terminal", &attach]);
+    let shown = || t.run(&["list-clients", "-F", "#{session_name}"]);
+    t.wait("terminal", |_, _| shown() == "other");
+    t.run(&["send-keys", "-t", "other:", AO, "Enter"]);
+    t.wait("jump to the session", |_, _| shown() == "main");
+
+    // The first one carries on.
+    t.agent_says("did alpha");
+    t.thread("beta");
+}
+
+#[test]
+fn a_second_ao_in_another_tmux_server_is_refused() {
+    let t = Tmux::start();
+    let other = Tmux::shell();
+    let home = format!("AO_HOME={}", t.path("home"));
+    other.keys(&[&format!("{home} {AO}"), "Enter"]);
+    other.sees("already running in another tmux server");
 }
 
 #[test]

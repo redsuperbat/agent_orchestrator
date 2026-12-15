@@ -36,7 +36,7 @@ Run `ao` inside tmux. Press `a` to add a project, then `n` to start a thread. Fo
 | `D` | Delete the thread with its worktree or scratch folder, or an empty project |
 | `q` | Quit; agents keep running |
 
-To get back from the agent to the sidebar, use your tmux keys for moving between panes.
+To get back from the agent to the sidebar, use your tmux keys for moving between panes. Or run `ao` in any other pane: there is only one sidebar, and a second `ao` takes you to it.
 
 ### Names
 

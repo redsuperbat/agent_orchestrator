@@ -259,6 +259,52 @@ impl Screen {
     }
 }
 
+/// A pane, and the tmux server it is on: other servers use the same pane ids.
+pub struct Place {
+    server: String,
+    pane: String,
+}
+
+impl Place {
+    /// The pane this runs in.
+    pub fn own() -> Result<Self> {
+        let pane = own_pane()?;
+        // TMUX is the server's socket and process id, then the session.
+        let tmux = std::env::var("TMUX")?;
+        let server = tmux.rsplit_once(',').map_or(tmux.as_str(), |(s, _)| s);
+        Ok(Self {
+            server: server.into(),
+            pane,
+        })
+    }
+
+    pub fn parse(text: &str) -> Option<Self> {
+        let (server, pane) = text.split_once('\n')?;
+        Some(Self {
+            server: server.into(),
+            pane: pane.into(),
+        })
+    }
+
+    /// Take the user from this pane to another one, in whatever window or session it is.
+    pub fn go_to(&self, there: &Self) -> Result<()> {
+        if self.server != there.server {
+            bail!("ao is already running in another tmux server");
+        }
+        let pane = &there.pane;
+        tmux(&["select-window", "-t", pane, ";", "select-pane", "-t", pane])?;
+        // Fails when no terminal is attached, and then there is nobody to take along.
+        let _ = tmux(&["switch-client", "-t", pane]);
+        Ok(())
+    }
+}
+
+impl std::fmt::Display for Place {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "{}\n{}", self.server, self.pane)
+    }
+}
+
 /// The pane this runs in.
 fn own_pane() -> Result<String> {
     std::env::var("TMUX_PANE")
