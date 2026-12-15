@@ -45,10 +45,10 @@ fn start(db: &Db, t: &Thread) -> Result<()> {
 
 fn set_up(db: &Db, cfg: &Config, t: &Thread) -> Result<()> {
     let project = db.project_of(&t.id)?;
+    let top = git::toplevel(&project.path)
+        .ok_or_else(|| eyre!("{} is not in a git repository", project.path))?;
     // It exists when an earlier setup got this far and a command below failed.
     if !Path::new(&t.cwd).exists() {
-        let top = git::toplevel(&project.path)
-            .ok_or_else(|| eyre!("{} is not in a git repository", project.path))?;
         let (Some(branch), Some(base)) = (&t.branch, &t.base_ref) else {
             bail!("the thread has no branch to make a worktree for");
         };
@@ -58,6 +58,7 @@ fn set_up(db: &Db, cfg: &Config, t: &Thread) -> Result<()> {
             bail!("git worktree add failed");
         }
     }
+    share_direnv_approval(Path::new(&top), Path::new(&t.cwd))?;
     for command in cfg.post_create(&project.path) {
         println!("$ {command}");
         let status = Command::new("sh")
@@ -69,6 +70,35 @@ fn set_up(db: &Db, cfg: &Config, t: &Thread) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Approve the worktree's `.envrc` if the user approved the same text in the project. direnv keeps
+/// approvals by path, so it would block every new worktree otherwise.
+fn share_direnv_approval(top: &Path, worktree: &Path) -> Result<()> {
+    let read = |dir: &Path| std::fs::read(dir.join(".envrc")).ok();
+    let envrc = read(worktree);
+    if envrc.is_none() || envrc != read(top) || !direnv_allows(top) {
+        return Ok(());
+    }
+    println!("Allowing .envrc, as in {}", top.display());
+    let status = Command::new("direnv").arg("allow").arg(worktree).status()?;
+    if !status.success() {
+        bail!("direnv allow failed");
+    }
+    Ok(())
+}
+
+/// Whether the user has approved the `.envrc` in this folder. False without direnv.
+fn direnv_allows(dir: &Path) -> bool {
+    let status = Command::new("direnv")
+        .args(["status", "--json"])
+        .current_dir(dir)
+        .output();
+    status
+        .ok()
+        .and_then(|out| serde_json::from_slice::<serde_json::Value>(&out.stdout).ok())
+        // 0 is allowed, 1 not yet, 2 denied.
+        .is_some_and(|status| status["state"]["foundRC"]["allowed"] == 0)
 }
 
 /// A command in the folder's direnv environment, when it has one.

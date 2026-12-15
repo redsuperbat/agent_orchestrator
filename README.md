@@ -77,10 +77,10 @@ Optional, in `~/.config/agent_orchestrator/config.toml`:
 claude = "claude"           # program to start
 mode = "bypassPermissions"  # or auto, acceptEdits, manual, plan
 sidebar_width = 34
-post_create = ["direnv allow"]  # run in every new worktree
+post_create = ["git submodule update --init"]  # run in every new worktree
 
 [project."~/Workspace/app"]
-post_create = ["direnv allow", "npm ci"]  # replaces the list above
+post_create = ["npm ci"]  # replaces the list above
 ```
 
 **New threads never ask for permission by default.** Set `mode`, or pick another one when you start a thread.
@@ -91,7 +91,7 @@ post_create = ["direnv allow", "npm ci"]  # replaces the list above
 - Claude reports what it does through hooks passed at launch, so your own Claude settings stay as they are.
 - Threads are kept in `~/.local/share/agent_orchestrator/state.db`, with your prompts and Claude's last answers. Full conversations stay with Claude.
 - Each turn's start and end is saved in the repository as a git tree under `refs/ao/`. Untracked files that aren't ignored are included. Your branches, history and staging area stay as they are, and deleting a thread removes them.
-- Worktrees go in `<repo>__worktrees/`.
+- Worktrees go in `<repo>__worktrees/`. If you have allowed the project's `.envrc` in direnv, an identical one in a new worktree is allowed too.
 - `AO_HOME` puts config and data in one folder of your choice.
 
 Closing the sidebar's whole tmux window also closes the agent shown in it. Its thread can be resumed.
@@ -102,5 +102,5 @@ Closing the sidebar's whole tmux window also closes the agent shown in it. Its t
 cargo build
 cargo clippy --all-targets -- -D warnings
 cargo fmt
-cargo test  # starts tmux servers of its own
+cargo test  # starts tmux servers of its own, and needs direnv
 ```

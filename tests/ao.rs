@@ -102,7 +102,24 @@ impl Tmux {
         c.args(["-S", &self.path("tmux"), "-f", "/dev/null"])
             .args(args);
         c.env_remove("TMUX").env_remove("TMUX_PANE");
+        // Where direnv keeps its approvals.
+        c.env("XDG_DATA_HOME", self.path("data"));
         c
+    }
+
+    /// Commit an `.envrc`, without approving it.
+    fn commit_envrc(&self) {
+        self.write(".envrc", b"export FROM_ENVRC=1\n");
+        self.git(&["add", ".envrc"]);
+        self.git(&["commit", "-qm", "envrc"]);
+    }
+
+    /// Approve the repository's `.envrc`, as the user would.
+    fn direnv_allow(&self) {
+        let mut c = Command::new("direnv");
+        c.args(["allow", &self.path("repo")]);
+        c.env("XDG_DATA_HOME", self.path("data"));
+        assert!(c.status().expect("direnv is installed").success());
     }
 
     fn run(&self, args: &[&str]) -> String {
@@ -175,6 +192,17 @@ impl Tmux {
         self.keys(&["n"]);
         self.sees("New thread");
         self.type_text(prompt);
+        self.keys(&["Enter"]);
+        self.misses("New thread");
+    }
+
+    #[track_caller]
+    fn begin_in_worktree(&self, prompt: &str) {
+        self.keys(&["n"]);
+        self.sees("New thread");
+        self.type_text(prompt);
+        self.keys(&["Tab", "Tab", "Tab", "Right"]);
+        self.sees("a new worktree");
         self.keys(&["Enter"]);
         self.misses("New thread");
     }
@@ -637,12 +665,7 @@ fn only_the_projects_resumable_sessions_are_listed() {
 #[test]
 fn a_worktree_from_start_to_delete() {
     let t = Tmux::start();
-    t.keys(&["n"]);
-    t.sees("New thread");
-    t.type_text("write one");
-    t.keys(&["Tab", "Tab", "Tab", "Right"]);
-    t.sees("a new worktree");
-    t.keys(&["Enter"]);
+    t.begin_in_worktree("write one");
     t.agent_says("did write one");
     let worktree = t.path("repo__worktrees/write-one");
     let worktree = Path::new(&worktree);
@@ -663,6 +686,36 @@ fn a_worktree_from_start_to_delete() {
     // Nothing is left behind, in branches or elsewhere.
     let refs = t.git(&["for-each-ref", "--format=%(refname)"]);
     assert_eq!(refs, "refs/heads/main\n");
+}
+
+#[test]
+fn an_approved_envrc_is_approved_in_worktrees_too() {
+    let t = Tmux::start();
+    t.commit_envrc();
+    t.direnv_allow();
+    t.begin_in_worktree("alpha");
+    t.agent_says("did alpha");
+}
+
+#[test]
+fn an_envrc_the_user_has_not_approved_stays_blocked() {
+    let t = Tmux::start();
+    t.commit_envrc();
+    t.begin_in_worktree("alpha");
+    t.agent_says(".envrc is blocked");
+    t.sees("✕ alpha");
+}
+
+#[test]
+fn approving_another_envrc_is_not_enough() {
+    let t = Tmux::start();
+    t.commit_envrc();
+    // The worktree gets the committed one.
+    t.write(".envrc", b"export FROM_ENVRC=2\n");
+    t.direnv_allow();
+    t.begin_in_worktree("alpha");
+    t.agent_says(".envrc is blocked");
+    t.sees("✕ alpha");
 }
 
 #[test]
