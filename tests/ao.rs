@@ -464,7 +464,7 @@ fn renaming_beats_the_prompt() {
     t.tell("/compact");
     t.agent_says("did /compact");
     t.sees("✓ new thread");
-    t.keys(&["e"]);
+    t.keys(&["E"]);
     t.sees("name: new thread");
     t.type_text(" two");
     t.keys(&["Enter"]);
@@ -519,7 +519,7 @@ fn names_follow_the_work_until_the_user_types_one() {
     t.tell("more");
     t.sees("✓ Gate paint");
 
-    t.keys(&["e"]);
+    t.keys(&["E"]);
     t.sees("name: Gate paint");
     t.type_text(" job");
     t.keys(&["Enter"]);
@@ -832,6 +832,73 @@ fn only_the_projects_resumable_sessions_are_listed() {
     t.keys(&["y"]);
     t.misses("Worktree");
     assert!(Path::new(&tree).exists());
+}
+
+// The editor
+
+/// Start ao in a shell with this $EDITOR, in a terminal: popups need one to open in.
+fn start_with_editor(t: &Tmux, editor: &str) {
+    let attach = format!("env -u TMUX tmux -S {} attach -t main", t.path("tmux"));
+    let size = ["-x", "120", "-y", "40"];
+    t.run(
+        &[
+            &["new-session", "-d", "-s", "terminal"],
+            &size[..],
+            &[&attach],
+        ]
+        .concat(),
+    );
+    t.wait("terminal", |_, _| {
+        t.run(&["list-clients", "-F", "#{session_name}"]) == "main"
+    });
+    t.keys(&[&format!("export EDITOR='{editor}'; clear"), "Enter"]);
+    t.open();
+    t.keys(&["a"]);
+    t.sees("Add a project");
+    t.keys(&["Enter"]);
+    t.sees(" repo");
+}
+
+#[test]
+fn the_editor_opens_the_project_or_the_threads_worktree() {
+    let t = Tmux::shell();
+    // Writes down where it was started, and its arguments.
+    let (script, log) = (t.path("editor"), t.path("opened"));
+    std::fs::write(&script, format!("echo \"$PWD $*\" >> '{log}'\n")).unwrap();
+    start_with_editor(&t, &format!("sh {script} --wait"));
+    let opened = || std::fs::read_to_string(&log).unwrap_or_default();
+
+    t.keys(&["e"]);
+    let project = format!("{} --wait\n", t.path("repo"));
+    t.wait("editor in the project", |_, _| opened() == project);
+
+    t.begin_in_worktree("alpha");
+    t.agent_says("did alpha");
+    t.keys(&["e"]);
+    t.wait("editor in the worktree", |_, _| {
+        let all = opened();
+        let last = all.strip_prefix(&project).unwrap_or_default();
+        last.starts_with(&t.path("repo__worktrees/")) && last.ends_with(" --wait\n")
+    });
+}
+
+#[test]
+fn an_editor_that_fails_shows_why() {
+    let t = Tmux::shell();
+    start_with_editor(&t, "no-such-editor");
+    t.keys(&["e"]);
+    t.wait("error", |_, _| {
+        let screen = t.run(&["capture-pane", "-p", "-t", "terminal:"]);
+        screen.contains("no-such-editor") && screen.contains("Press enter to close.")
+    });
+}
+
+#[test]
+fn without_an_editor_it_says_so() {
+    let t = Tmux::shell();
+    start_with_editor(&t, "");
+    t.keys(&["e"]);
+    t.sees("$EDITOR is not set");
 }
 
 // Worktrees

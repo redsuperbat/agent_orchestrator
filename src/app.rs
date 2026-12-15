@@ -682,7 +682,7 @@ impl App {
                 let t = self.thread()?;
                 self.name(t)?;
             }
-            KeyCode::Char('e') => {
+            KeyCode::Char('E') => {
                 let title = self.thread()?.title;
                 self.open(Modal::Rename(input(&title)))?;
             }
@@ -713,6 +713,7 @@ impl App {
                     .ok_or_else(|| eyre!("not in a git repository: {}", t.cwd))?;
                 self.screen.popup(&dir, &["lazygit"])?;
             }
+            KeyCode::Char('e') => self.open_editor()?,
             KeyCode::Char('?') => self.open(Modal::Help)?,
             _ => {}
         }
@@ -730,6 +731,25 @@ impl App {
             self.launch(&t)?;
         }
         self.screen.focus_agent()
+    }
+
+    /// Open the thread's folder, or the selected project's, by running the user's editor in it.
+    fn open_editor(&self) -> Result<()> {
+        let dir = match self.selected {
+            Some(Sel::Project(_)) => self.projects[self.current_project()].path.clone(),
+            _ => self.thread()?.cwd,
+        };
+        // tmux would start in another folder without a word.
+        if !Path::new(&dir).is_dir() {
+            bail!("there is no folder {dir}");
+        }
+        let editor = std::env::var("EDITOR").unwrap_or_default();
+        if editor.trim().is_empty() {
+            bail!("$EDITOR is not set");
+        }
+        // Through a shell, as it can have arguments. An error stays on screen.
+        let command = format!("{editor} || {{ echo 'Press enter to close.'; read -r _; }}");
+        self.screen.popup(&dir, &["sh", "-c", &command])
     }
 
     fn launch(&mut self, t: &Thread) -> Result<()> {
@@ -769,7 +789,7 @@ impl App {
     /// Have Claude name the thread after its conversation.
     fn name(&mut self, t: Thread) -> Result<()> {
         if t.session_id.is_none() {
-            bail!("nothing to name it after yet: e types a name");
+            bail!("nothing to name it after yet: E types a name");
         }
         if !self.naming.insert(t.id.clone()) {
             return Ok(());

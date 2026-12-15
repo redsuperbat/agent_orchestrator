@@ -26,9 +26,10 @@ Run `ao` inside tmux. Press `a` to add a project, then `n` to start a thread. Fo
 | `a` | Add a project |
 | `d` | Review changes |
 | `l` | Open lazygit in the thread's folder |
+| `e` | Run `$EDITOR` in the thread's folder, or an empty project's |
 | `r` / `x` | Resume / stop the agent |
 | `R` | Have Claude name the thread after what it is working on |
-| `e` | Edit the name |
+| `E` | Edit the name |
 | `s` | Settle a finished thread; again to undo |
 | `z` | Snooze; again to wake. It also wakes when it needs you |
 | `v` | List snoozed and settled threads too |
@@ -42,7 +43,7 @@ To get back from the agent to the sidebar, use your tmux keys for moving between
 
 A thread starts out named after its first prompt. Claude then keeps the name in step with the work: it gives a new one 20 seconds into each turn and when the turn ends, and none while nothing happens. A spinner replaces the thread's age meanwhile.
 
-A name you type with `e` stays until you press `R`, which also turns automatic naming back on for that thread.
+A name you type with `E` stays until you press `R`, which also turns automatic naming back on for that thread.
 
 Each naming is a separate `claude -p` call on Haiku that reads a copy of the conversation, without tools. Nothing is added to the session itself. It counts towards your usage, about $0.01 for a conversation of 50,000 tokens. `auto_name = false` leaves only `R`.
 
