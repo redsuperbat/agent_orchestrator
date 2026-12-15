@@ -91,6 +91,8 @@ text_enum!(
         Active => "active",
         Snoozed => "snoozed",
         Settled => "settled",
+        // Its worktree may be gone; launching it brings that back.
+        Archived => "archived",
     }
 );
 
@@ -138,6 +140,7 @@ pub enum Group {
     Working,
     Snoozed,
     Settled,
+    Archived,
 }
 
 /// A turn this old says enough to name the thread after it.
@@ -158,6 +161,7 @@ impl Thread {
 
     pub fn group(&self, now: i64) -> Group {
         match self.status {
+            _ if self.lifecycle == Lifecycle::Archived => Group::Archived,
             _ if self.lifecycle == Lifecycle::Settled => Group::Settled,
             _ if self.lifecycle == Lifecycle::Snoozed => Group::Snoozed,
             Status::Waiting => Group::Blocked,
@@ -511,7 +515,7 @@ impl Db {
             .prepare_cached(
                 "SELECT t.id FROM threads t JOIN turns u \
                  ON u.id = (SELECT max(id) FROM turns WHERE thread_id = t.id) \
-                 WHERE NOT t.title_custom AND t.lifecycle != 'settled' \
+                 WHERE NOT t.title_custom AND t.lifecycle NOT IN ('settled', 'archived') \
                  AND CASE WHEN u.ended_at IS NULL \
                  THEN u.started_at <= ?1 - ?2 \
                  AND t.named_at <= u.started_at \
@@ -582,6 +586,16 @@ impl Db {
             "UPDATE threads SET lifecycle = 'settled', snooze_until = NULL, unread = 0, \
              updated_at = ? WHERE id = ?",
             params![now(), id],
+        )?;
+        Ok(())
+    }
+
+    /// `needs_setup` is whether its worktree has to be made again when it comes back.
+    pub fn archive(&self, id: &str, needs_setup: bool) -> Result<()> {
+        self.0.execute(
+            "UPDATE threads SET lifecycle = 'archived', snooze_until = NULL, unread = 0, \
+             needs_setup = ?, updated_at = ? WHERE id = ?",
+            params![needs_setup, now(), id],
         )?;
         Ok(())
     }

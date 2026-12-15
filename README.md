@@ -32,9 +32,9 @@ Run `ao` inside tmux. Press `a` to add a project, then `n` to start a thread. Fo
 | `E` | Edit the name |
 | `s` | Settle a finished thread; again to undo |
 | `z` | Snooze; again to wake. It also wakes when it needs you |
-| `v` | List snoozed and settled threads too |
+| `v` | List snoozed, settled and archived threads too |
 | `/` | Search titles, branches, projects and prompts |
-| `D` | Delete the thread with its worktree or scratch folder, or an empty project |
+| `D` | Archive the thread; on an archived one, delete it for good. Also removes an empty project |
 | `q` | Quit; agents keep running |
 
 To get back from the agent to the sidebar, use your tmux keys for moving between panes. Or run `ao` in any other pane: there is only one sidebar, and a second `ao` takes you to it.
@@ -46,7 +46,7 @@ The list works like an inbox. From top to bottom:
 1. Threads that wait for you: a permission, a question, or a dialog at startup.
 2. Threads where it is your turn. One goes to the top when its agent finishes, fails or is interrupted, and when you wake it or undo settling it.
 3. **Working**, by your latest prompt. Threads whose agent waits for something in the background stay here too, until a turn ends with nothing left to wait for.
-4. **Snoozed**, the next to wake first, and **Settled**, the latest first. `v` shows these.
+4. **Snoozed**, the next to wake first, then **Settled** and **Archived**, the latest first. `v` shows these.
 5. Projects without open threads.
 
 Stopping or resuming an idle agent doesn't move its thread. The time on the right is since the thread last came back to you, or since your prompt while the agent works.
@@ -61,7 +61,15 @@ Each naming is a separate `claude -p` call on Haiku that reads a copy of the con
 
 ### Threads without a project
 
-Each one gets an empty folder of its own, in `~/.local/share/agent_orchestrator/scratch/`. They say "No project" in the list. The folder isn't a git repository, so there are no worktrees or diffs unless the agent runs `git init` in it. Deleting the thread deletes the folder; if there is anything in it, you are shown what and have to type `delete`.
+Each one gets an empty folder of its own, in `~/.local/share/agent_orchestrator/scratch/`. They say "No project" in the list. The folder isn't a git repository, so there are no worktrees or diffs unless the agent runs `git init` in it. Archiving the thread leaves the folder; deleting it for good deletes the folder too.
+
+### Archiving
+
+`D` stops the agent and archives the thread, after you confirm with `enter`. To bring it back, list it with `v` or find it with `/`, and press `enter`: the conversation resumes where it was.
+
+A worktree that ao made is removed meanwhile, unless another thread works in it. Its branch stays, and its uncommitted changes are saved in the repository. Bringing the thread back makes the worktree again, puts the changes back, unstaged, and runs `post_create`. Files that git ignores are not saved. If the branch was deleted, it is made again; if it got new commits while there are uncommitted changes to put back, the worktree starts detached at the old commit.
+
+`D` on an archived thread deletes it for good, with its worktree and branch or its scratch folder. If that would lose work that exists nowhere else, you are shown what and have to type `delete`.
 
 ### Threads started by agents
 
@@ -126,7 +134,7 @@ post_create = ["npm ci"]  # replaces the list above
 - Agents run in a detached tmux session, `ao-agents`. The selected one is swapped into the pane beside the sidebar.
 - Claude reports what it does through hooks passed at launch, so your own Claude settings stay as they are.
 - Threads are kept in `~/.local/share/agent_orchestrator/state.db`, with your prompts and Claude's last answers. Full conversations stay with Claude.
-- Each turn's start and end is saved in the repository as a git tree under `refs/ao/`. Untracked files that aren't ignored are included. Your branches, history and staging area stay as they are, and deleting a thread removes them.
+- Each turn's start and end is saved in the repository as a git tree under `refs/ao/`. Untracked files that aren't ignored are included. Your branches, history and staging area stay as they are, and deleting a thread for good removes them.
 - Worktrees go in `<repo>__worktrees/`. If you have allowed the project's `.envrc` in direnv, an identical one in a new worktree is allowed too.
 - `AO_HOME` puts config and data in one folder of your choice.
 

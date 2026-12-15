@@ -90,30 +90,36 @@ pub fn default_branch(dir: &str) -> Option<String> {
 pub fn snapshot(dir: &str) -> Option<String> {
     let deadline = Instant::now() + SNAPSHOT_LIMIT;
     let top = toplevel(dir)?;
-    let index = run(
-        &top,
-        &["rev-parse", "--path-format=absolute", "--git-path", "index"],
-    )
-    .ok()?;
-    let copy = TempIndex::new();
-    // Starting from the real index, git only reads files that changed. A new repo has none.
-    if Path::new(&index).exists() {
-        std::fs::copy(&index, &copy.0).ok()?;
-    }
-    let with_copy = |args: &[&str]| {
-        let mut c = git(&top);
-        c.args(args).env("GIT_INDEX_FILE", &copy.0);
-        c
-    };
-    run_until(with_copy(&["add", "--all", "--ignore-errors"]), deadline)?;
-    Some(output(with_copy(&["write-tree"])).ok()?.trim().to_string())
+    let copy = TempIndex::of(&top).ok()?;
+    let add = copy.git(&top, &["add", "--all", "--ignore-errors"]);
+    run_until(add, deadline)?;
+    let tree = output(copy.git(&top, &["write-tree"])).ok()?;
+    Some(tree.trim().to_string())
 }
 
 struct TempIndex(PathBuf);
 
 impl TempIndex {
-    fn new() -> Self {
-        Self(std::env::temp_dir().join(format!("ao-index-{}", uuid::Uuid::new_v4())))
+    /// A copy of a checkout's index.
+    fn of(top: &str) -> Result<Self> {
+        let index = run(
+            top,
+            &["rev-parse", "--path-format=absolute", "--git-path", "index"],
+        )?;
+        let name = format!("ao-index-{}", uuid::Uuid::new_v4());
+        let copy = Self(std::env::temp_dir().join(name));
+        // Starting from the real index, git only reads files that changed. A new repo has none.
+        if Path::new(&index).exists() {
+            std::fs::copy(&index, &copy.0)?;
+        }
+        Ok(copy)
+    }
+
+    /// A git command that uses this index.
+    fn git(&self, top: &str, args: &[&str]) -> Command {
+        let mut c = git(top);
+        c.args(args).env("GIT_INDEX_FILE", &self.0);
+        c
     }
 }
 
@@ -147,12 +153,146 @@ pub fn keep(dir: &str, thread: &str, turn: i64, end: &str, tree: &str) {
     let _ = run(dir, &["update-ref", &name, tree]);
 }
 
-/// Let go of a deleted thread's snapshots.
+/// Let go of a deleted thread's snapshots, and of its archived worktree.
 pub fn forget(dir: &str, thread: &str) {
-    let prefix = format!("refs/ao/{thread}/");
-    let refs = run(dir, &["for-each-ref", "--format=%(refname)", &prefix]).unwrap_or_default();
+    forget_refs(dir, &format!("refs/ao/{thread}/"));
+}
+
+fn forget_refs(dir: &str, prefix: &str) {
+    let refs = run(dir, &["for-each-ref", "--format=%(refname)", prefix]).unwrap_or_default();
     for name in refs.lines() {
         let _ = run(dir, &["update-ref", "-d", name]);
+    }
+}
+
+// Archived worktrees
+
+/// What a worktree had when it was archived. Kept in refs, so git doesn't collect it:
+/// `files`, and `head/<branch>` or `detached`, under `refs/ao/<thread>/archived/`.
+pub struct Archived {
+    /// None when it was detached.
+    branch: Option<String>,
+    head: String,
+    /// A tree with the uncommitted changes in it.
+    files: String,
+}
+
+fn archive_refs(thread: &str) -> String {
+    format!("refs/ao/{thread}/archived/")
+}
+
+/// Save what `worktree` takes to bring a worktree back. Fails when something can't be saved.
+pub fn archive(top: &str, path: &str, thread: &str) -> Result<()> {
+    let head = run(path, &["rev-parse", "--verify", "HEAD^{commit}"])?;
+    let files = everything(path)?;
+    let prefix = archive_refs(thread);
+    forget_refs(top, &prefix);
+    let name = branch(path).map_or("detached".into(), |b| format!("head/{b}"));
+    run(top, &["update-ref", &format!("{prefix}files"), &files])?;
+    run(top, &["update-ref", &format!("{prefix}{name}"), &head])?;
+    Ok(())
+}
+
+/// Like `snapshot`, but takes as long as it needs, and fails when it would miss something.
+fn everything(path: &str) -> Result<String> {
+    let copy = TempIndex::of(path)?;
+    output(copy.git(path, &["add", "--all"]))?;
+    let status = [
+        "status",
+        "--porcelain",
+        "--untracked-files=all",
+        "--ignore-submodules=none",
+    ];
+    let status = output(copy.git(path, &status))?;
+    // The second column is what differs from the index.
+    if let Some(line) = status.lines().find(|l| l.get(1..2) != Some(" ")) {
+        bail!("can't save {}", line.get(3..).unwrap_or(line));
+    }
+    let tree = output(copy.git(path, &["write-tree"]))?;
+    let tree = tree.trim();
+    // Git only notes the commit of a repository inside this one, not what is in it.
+    let changes = run(path, &["diff-tree", "-r", "HEAD", tree])?;
+    let nested = |l: &&str| l.split(' ').nth(1) == Some("160000");
+    if let Some((_, name)) = changes
+        .lines()
+        .find(nested)
+        .and_then(|l| l.split_once('\t'))
+    {
+        bail!("can't save the git repository inside it: {name}");
+    }
+    Ok(tree.into())
+}
+
+pub fn archived(top: &str, thread: &str) -> Option<Archived> {
+    let prefix = archive_refs(thread);
+    let format = "--format=%(objectname) %(refname)";
+    let refs = run(top, &["for-each-ref", format, &prefix]).ok()?;
+    let (mut head, mut files) = (None, None);
+    for line in refs.lines() {
+        let (id, name) = line.split_once(' ')?;
+        match name.strip_prefix(&prefix)? {
+            "files" => files = Some(id.to_string()),
+            name => head = Some((name.strip_prefix("head/").map(String::from), id.to_string())),
+        }
+    }
+    let (branch, head) = head?;
+    let files = files?;
+    Some(Archived {
+        branch,
+        head,
+        files,
+    })
+}
+
+impl Archived {
+    fn is_clean(&self, top: &str) -> bool {
+        run(top, &["rev-parse", &format!("{}^{{tree}}", self.head)]).is_ok_and(|t| t == self.files)
+    }
+
+    /// The command that makes the worktree again, like `add_worktree`.
+    pub fn worktree(&self, top: &str, path: &str) -> Command {
+        let mut c = Command::new("git");
+        c.args(["-C", top, "worktree", "add"]);
+        let tip = |b: &String| run(top, &["rev-parse", "--verify", &format!("refs/heads/{b}")]);
+        match self.branch.as_ref().map(|b| (b, tip(b))) {
+            Some((b, Err(_))) => c.args(["--no-track", "-b", b, path, &self.head]),
+            Some((b, Ok(tip))) if tip == self.head || self.is_clean(top) => c.args([path, b]),
+            // On a branch that moved on, the saved files would undo its new commits.
+            _ => c.args(["--detach", path, &self.head]),
+        };
+        c
+    }
+
+    /// Put the uncommitted changes back in the new worktree, and let go of what was saved.
+    pub fn restore(&self, top: &str, path: &str, thread: &str) -> Result<()> {
+        if !self.is_clean(top) {
+            let source = format!("--source={}", self.files);
+            run(path, &["restore", &source, "--worktree", "--", "."])?;
+        }
+        forget_refs(top, &archive_refs(thread));
+        Ok(())
+    }
+
+    /// What deleting this and the thread's branch would lose for good.
+    pub fn losses(&self, top: &str, branch: &str) -> Result<Vec<String>> {
+        let files = [
+            "diff",
+            "--name-only",
+            "--no-renames",
+            &self.head,
+            &self.files,
+        ];
+        let mut lost: Vec<String> = run(top, &files)?
+            .lines()
+            .map(|l| format!("uncommitted: {l}"))
+            .collect();
+        let mut revs = vec![self.head.as_str()];
+        let goes = exists(top, &format!("refs/heads/{branch}")) && !in_use(top, branch);
+        if goes {
+            revs.push(branch);
+        }
+        lost.extend(only_on(top, &revs, goes.then_some(branch))?);
+        Ok(lost)
     }
 }
 
@@ -225,15 +365,28 @@ pub fn losses(path: &str, branch: &str) -> Result<Vec<String>> {
         .lines()
         .map(|l| format!("uncommitted: {}", l.get(3..).unwrap_or(l)))
         .collect();
-    let mut c = git(path);
-    c.args(["log", "--format=commit %h: %s", "HEAD", branch, "--not"])
-        .arg(format!("--exclude={branch}"))
-        .args(["--branches", "--remotes", "--tags"]);
-    lost.extend(output(c)?.lines().map(String::from));
+    lost.extend(only_on(path, &["HEAD", branch], Some(branch))?);
     Ok(lost)
 }
 
-pub fn remove_worktree(top: &str, path: &str, branch: &str) -> Result<()> {
+/// The commits in `revs` that no branch or tag has, other than the branch `except`.
+fn only_on(dir: &str, revs: &[&str], except: Option<&str>) -> Result<Vec<String>> {
+    let mut c = git(dir);
+    c.args(["log", "--format=commit %h: %s"])
+        .args(revs)
+        .arg("--not")
+        .args(except.map(|b| format!("--exclude={b}")))
+        .args(["--branches", "--remotes", "--tags"]);
+    Ok(output(c)?.lines().map(String::from).collect())
+}
+
+/// Whether the branch is checked out somewhere.
+fn in_use(top: &str, branch: &str) -> bool {
+    let name = format!("refs/heads/{branch}");
+    run(top, &["for-each-ref", "--format=%(worktreepath)", &name]).is_ok_and(|p| !p.is_empty())
+}
+
+pub fn remove_worktree(top: &str, path: &str) -> Result<()> {
     if Path::new(path).exists() {
         // The agent was just told to quit and may still write a last file.
         let mut tries = 0;
@@ -247,7 +400,12 @@ pub fn remove_worktree(top: &str, path: &str, branch: &str) -> Result<()> {
     } else {
         run(top, &["worktree", "prune"])?;
     }
-    if exists(top, &format!("refs/heads/{branch}")) {
+    Ok(())
+}
+
+/// Delete a thread's branch, unless the user has it checked out elsewhere by now.
+pub fn delete_branch(top: &str, branch: &str) -> Result<()> {
+    if exists(top, &format!("refs/heads/{branch}")) && !in_use(top, branch) {
         run(top, &["branch", "-D", "--", branch])?;
     }
     Ok(())

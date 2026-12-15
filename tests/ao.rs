@@ -187,6 +187,15 @@ impl Tmux {
         self.sees(&format!("✓ {prompt}"));
     }
 
+    /// Archive the selected thread.
+    #[track_caller]
+    fn archive(&self, title: &str) {
+        self.keys(&["D"]);
+        self.sees(&format!("Archive \"{title}\"?"));
+        self.keys(&["Enter"]);
+        self.misses("esc go back");
+    }
+
     #[track_caller]
     fn begin(&self, prompt: &str) {
         self.keys(&["n"]);
@@ -658,17 +667,45 @@ fn a_thread_can_start_in_another_mode() {
 }
 
 #[test]
-fn deleting_takes_a_yes_and_keeps_the_projects_files() {
+fn an_archived_thread_can_be_brought_back() {
+    let t = Tmux::start();
+    t.thread("alpha");
+    t.keys(&["D"]);
+    t.sees("Archive \"alpha\"?");
+    t.keys(&["Escape"]);
+    t.misses("Archive \"alpha\"?");
+    t.sees("✓ alpha");
+    t.archive("alpha");
+    t.sees("1 archived");
+    t.misses("· alpha");
+
+    t.keys(&["v"]);
+    t.wait("alpha archived", |left, _| {
+        in_order(left, &["Archived", "· alpha"])
+    });
+    t.keys(&["g", "s"]);
+    t.sees("it is archived");
+    t.keys(&["Enter"]);
+    t.agent_says("fake resume");
+    t.sees("● alpha");
+    t.misses("Archived");
+}
+
+#[test]
+fn deleting_for_good_keeps_the_projects_files() {
     let t = Tmux::start();
     t.thread("write one");
+    t.archive("write one");
     t.keys(&["D"]);
-    t.sees("Delete \"write one\"?");
-    t.keys(&["n"]);
-    t.misses("Delete \"write one\"?");
-    t.sees("✓ write one");
+    t.sees("archived threads: press v");
+    t.keys(&["v", "g", "D"]);
+    t.sees("Delete \"write one\" for good?");
+    t.keys(&["Escape"]);
+    t.misses("for good?");
+    t.sees("· write one");
     t.keys(&["D"]);
-    t.sees("Delete \"write one\"?");
-    t.keys(&["y"]);
+    t.sees("for good?");
+    t.keys(&["Enter"]);
     t.misses("write one");
     // The project can go now that it has no threads.
     t.keys(&["D"]);
@@ -713,13 +750,23 @@ fn a_thread_without_a_project_from_start_to_delete() {
     t.agent_says("did alpha");
     t.sees("✓ alpha");
     assert_eq!(folders().len(), 2);
-    // Nothing is in this one, so a yes is enough.
-    t.keys(&["D"]);
+    // Archiving leaves the folder.
+    t.archive("alpha");
+    t.sees("1 archived");
+    assert_eq!(folders().len(), 2);
+    t.keys(&["v"]);
+    t.wait("alpha archived", |left, _| {
+        in_order(left, &["✓ write one", "Archived", "· alpha"])
+    });
+    // Nothing is in this one, so enter is enough.
+    t.keys(&["G", "D"]);
     t.sees("Also deletes its folder");
-    t.keys(&["y"]);
+    t.keys(&["Enter"]);
     t.misses("alpha");
     assert_eq!(folders(), std::slice::from_ref(&folder));
 
+    t.archive("write one");
+    t.sees("· write one");
     t.keys(&["D"]);
     t.sees("  written.txt");
     t.keys(&["y", "Enter"]);
@@ -921,9 +968,11 @@ fn only_the_projects_resumable_sessions_are_listed() {
     t.wait("its folder", |_, right| right.contains("elsewhere"));
 
     // The worktree isn't ao's to delete.
-    t.keys(&["D"]);
-    t.sees("Delete \"Worktree\"?");
-    t.keys(&["y"]);
+    t.archive("Worktree");
+    t.keys(&["v", "g", "D"]);
+    t.sees("Delete \"Worktree\" for good?");
+    t.misses("Also deletes");
+    t.keys(&["Enter"]);
     t.misses("Worktree");
     assert!(Path::new(&tree).exists());
 }
@@ -1008,11 +1057,16 @@ fn a_worktree_from_start_to_delete() {
     assert!(worktree.join("written.txt").exists());
 
     t.sees("✓ write one");
+    t.archive("write one");
+    t.keys(&["v", "g"]);
+    // A spinner until its files are gone.
+    t.sees("· write one");
+    assert!(!worktree.exists());
     t.keys(&["D"]);
     t.sees("uncommitted: written.txt");
     t.keys(&["y", "Enter"]);
     std::thread::sleep(Duration::from_millis(300));
-    assert!(worktree.exists());
+    t.sees("for good?");
     t.keys(&["BSpace"]);
     t.type_text("delete");
     t.keys(&["Enter"]);
@@ -1021,6 +1075,87 @@ fn a_worktree_from_start_to_delete() {
     // Nothing is left behind, in branches or elsewhere.
     let refs = t.git(&["for-each-ref", "--format=%(refname)"]);
     assert_eq!(refs, "refs/heads/main\n");
+}
+
+/// A worktree thread, "alpha", with a commit and every kind of uncommitted change. Archived.
+fn archive_a_worktree(t: &Tmux) {
+    t.write("edited", b"old\n");
+    t.write("removed", b"old\n");
+    t.git(&["add", "."]);
+    t.git(&["commit", "-qm", "files"]);
+    t.begin_in_worktree("alpha");
+    t.agent_says("did alpha");
+    let tree = t.path("repo__worktrees/alpha");
+    t.git(&["-C", &tree, "commit", "-qm", "work", "--allow-empty"]);
+    let tree = Path::new(&tree);
+    std::fs::write(tree.join("edited"), "new\n").unwrap();
+    std::fs::remove_file(tree.join("removed")).unwrap();
+    std::fs::create_dir(tree.join("sub")).unwrap();
+    std::fs::write(tree.join("sub/added"), "new\n").unwrap();
+    t.sees("✓ alpha");
+    t.archive("alpha");
+    t.keys(&["v", "g"]);
+    // A spinner until its files are gone. The spaces tell it from the branch.
+    t.sees("· alpha  ");
+    assert!(!tree.exists());
+}
+
+const CHANGES: &str = " M edited\n D removed\n?? setup.txt\n?? sub/added\n";
+
+#[test]
+fn an_archived_worktree_comes_back_with_its_changes() {
+    let t = Tmux::start();
+    archive_a_worktree(&t);
+    let tree = t.path("repo__worktrees/alpha");
+    let status = || t.git(&["-C", &tree, "status", "--porcelain", "-uall"]);
+    let log = || t.git(&["-C", &tree, "log", "-1", "--format=%s %D"]);
+    t.keys(&["Enter"]);
+    t.agent_says("fake resume");
+    assert_eq!(status(), CHANGES);
+    assert_eq!(log(), "work HEAD -> alpha\n");
+
+    // Again, and now its branch is deleted meanwhile.
+    t.sees("● alpha");
+    t.archive("alpha");
+    t.sees("· alpha  ");
+    t.git(&["branch", "-D", "alpha"]);
+    t.keys(&["g", "Enter"]);
+    t.agent_says("fake resume");
+    assert_eq!(status(), CHANGES);
+    assert_eq!(log(), "work HEAD -> alpha\n");
+}
+
+#[test]
+fn an_archived_worktree_leaves_a_branch_that_moved_on_alone() {
+    let t = Tmux::start();
+    archive_a_worktree(&t);
+    t.git(&["switch", "-q", "alpha"]);
+    t.write("edited", b"later\n");
+    t.git(&["commit", "-qam", "later"]);
+    let tree = t.path("repo__worktrees/alpha");
+    t.keys(&["Enter"]);
+    t.agent_says("fake resume");
+    let status = t.git(&["-C", &tree, "status", "--porcelain", "-uall"]);
+    assert_eq!(status, CHANGES);
+    let log = t.git(&["-C", &tree, "log", "-1", "--format=%s %D"]);
+    assert_eq!(log, "work HEAD\n");
+    assert_eq!(t.git(&["log", "-1", "--format=%s", "alpha"]), "later\n");
+}
+
+#[test]
+fn a_worktree_that_cannot_be_saved_is_not_archived() {
+    let t = Tmux::start();
+    t.begin_in_worktree("alpha");
+    t.agent_says("did alpha");
+    t.sees("✓ alpha");
+    // Git would only note which commit this one is at.
+    let nested = t.path("repo__worktrees/alpha/nested");
+    t.git(&["init", "-q", &nested]);
+    t.git(&["-C", &nested, "commit", "-qm", "inner", "--allow-empty"]);
+    t.archive("alpha");
+    t.sees("can't save the git repository");
+    t.sees("○ alpha");
+    assert!(Path::new(&nested).exists());
 }
 
 #[test]

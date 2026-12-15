@@ -57,8 +57,19 @@ fn set_up(db: &Db, cfg: &Config, t: &Thread) -> Result<()> {
     let project = db.project_of(&t.id)?;
     let top = git::toplevel(&project.path)
         .ok_or_else(|| eyre!("{} is not in a git repository", project.path))?;
-    // It exists when an earlier setup got this far and a command below failed.
-    if !Path::new(&t.cwd).exists() {
+    if let Some(archived) = git::archived(&top, &t.id) {
+        println!("Bringing back worktree {}", t.cwd);
+        let status = archived.worktree(&top, &t.cwd).status()?;
+        if !status.success() {
+            bail!("git worktree add failed");
+        }
+        if let Err(e) = archived.restore(&top, &t.cwd, &t.id) {
+            // Everything is still saved, for another try.
+            let _ = git::remove_worktree(&top, &t.cwd);
+            return Err(e).wrap_err("could not bring back the uncommitted changes");
+        }
+    } else if !Path::new(&t.cwd).exists() {
+        // It exists when an earlier setup got this far and a command below failed.
         let (Some(branch), Some(base)) = (&t.branch, &t.base_ref) else {
             bail!("the thread has no branch to make a worktree for");
         };
