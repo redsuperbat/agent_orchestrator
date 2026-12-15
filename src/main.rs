@@ -1,8 +1,70 @@
 mod app;
+mod card;
+mod claude;
+mod config;
+mod db;
+mod diff;
+mod git;
+mod hook;
+mod run;
+mod tmux;
+mod ui;
 
-use app::App;
+use clap::{Parser, Subcommand};
+use color_eyre::{Result, eyre::bail};
 
-fn main() -> color_eyre::Result<()> {
-    color_eyre::install()?;
-    ratatui::run(|terminal| App::default().run(terminal))
+/// Run many Claude Code threads side by side in tmux.
+#[derive(Parser)]
+#[command(version)]
+struct Cli {
+    #[command(subcommand)]
+    command: Option<Internal>,
+}
+
+/// Commands ao runs itself.
+#[derive(Subcommand)]
+enum Internal {
+    /// Report an event from Claude (run by its hooks).
+    #[command(hide = true)]
+    Hook,
+    /// Start a thread's agent (run in its pane).
+    #[command(hide = true)]
+    Run { thread: String },
+    /// Describe the selected thread (run beside the sidebar).
+    #[command(hide = true)]
+    Card,
+}
+
+fn main() -> Result<()> {
+    match Cli::parse().command {
+        Some(Internal::Hook) => {
+            hook::run();
+            Ok(())
+        }
+        Some(Internal::Run { thread }) => run::run(&thread),
+        Some(Internal::Card) => card::run(),
+        None => {
+            color_eyre::config::HookBuilder::default()
+                .display_env_section(false)
+                .display_location_section(false)
+                .install()?;
+            sidebar()
+        }
+    }
+}
+
+fn sidebar() -> Result<()> {
+    let cfg = config::Config::load()?;
+    let dir = config::data_dir();
+    let db = db::Db::open(&dir)?;
+    // Two sidebars would pull the same agents back and forth. Released when we exit.
+    let lock = std::fs::File::create(dir.join("ui.lock"))?;
+    if lock.try_lock().is_err() {
+        bail!("ao is already running in another pane");
+    }
+    let screen = tmux::Screen::open(cfg.sidebar_width)?;
+    let mut app = app::App::new(db, cfg, screen)?;
+    let result = ratatui::run(|terminal| app.run(terminal));
+    app.close();
+    result
 }

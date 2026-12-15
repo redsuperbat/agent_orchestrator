@@ -1,69 +1,1247 @@
-use color_eyre::Result;
+//! The s.into_iter().any(|id| !(self.viewedebar's state, and what its keys do.
+
+use crate::{
+    config::{self, Config},
+    db::{self, Db, Lifecycle, Mode, NewThread, Project, Status, Thread, Turn},
+    diff::{self, Comment, Source},
+    git,
+    tmux::Screen,
+    ui,
+};
+use color_eyre::{
+    Result,
+    eyre::{bail, eyre},
+};
 use ratatui::{
-    DefaultTerminal, Frame,
-    crossterm::event::{self, Event, KeyCode, KeyEvent, KeyModifiers},
-    style::Stylize,
-    text::Line,
-    widgets::{Block, Paragraph},
+    DefaultTerminal,
+    crossterm::{
+        event::{
+            self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEvent,
+            KeyModifiers,
+        },
+        execute,
+    },
+};
+use ratatui_textarea::TextArea;
+use std::{
+    collections::{HashMap, HashSet},
+    io::Write,
+    path::Path,
+    sync::mpsc::{self, Receiver, Sender},
+    time::{Duration, Instant},
 };
 
-#[derive(Debug, Default)]
+const TICK: Duration = Duration::from_millis(100);
+const POLL_INTERVAL: Duration = Duration::from_secs(1);
+const NOTICE_TIME: Duration = Duration::from_secs(6);
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Sel {
+    /// Only projects without visible threads can be selected.
+    Project(i64),
+    Thread(String),
+}
+
+/// A line in the list, by index into `projects` or `threads`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Row {
+    Project(usize),
+    Thread(usize),
+}
+
+pub enum Modal {
+    Help,
+    Search(TextArea<'static>),
+    Rename(TextArea<'static>),
+    AddProject(TextArea<'static>),
+    Snooze,
+    NewThread(Box<Form>),
+    Delete(Box<Delete>),
+    Diff(Box<DiffView>),
+}
+
+impl Modal {
+    /// Whether it takes the whole window instead of fitting in the sidebar.
+    fn is_wide(&self) -> bool {
+        !matches!(self, Self::Search(_) | Self::Rename(_) | Self::Snooze)
+    }
+}
+
+pub struct Delete {
+    pub thread: Thread,
+    pub losses: Vec<String>,
+    /// Where "delete" has to be typed when something would be lost.
+    pub input: TextArea<'static>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Field {
+    Prompt,
+    Project,
+    Mode,
+    Place,
+    Branch,
+    Base,
+}
+
+pub struct Form {
+    pub field: Field,
+    pub project: usize,
+    pub mode: Mode,
+    /// None when the project isn't a git repository.
+    pub worktree: Option<bool>,
+    pub prompt: TextArea<'static>,
+    pub branch: TextArea<'static>,
+    pub base: TextArea<'static>,
+    pub error: Option<String>,
+}
+
+impl Form {
+    pub fn fields(&self) -> Vec<Field> {
+        let mut fields = vec![Field::Prompt, Field::Project, Field::Mode];
+        if let Some(worktree) = self.worktree {
+            fields.push(Field::Place);
+            if worktree {
+                fields.extend([Field::Branch, Field::Base]);
+            }
+        }
+        fields
+    }
+
+    fn step(&mut self, by: isize) {
+        let fields = self.fields();
+        let at = fields.iter().position(|f| *f == self.field).unwrap_or(0);
+        self.field = fields[step(at, by, fields.len())];
+    }
+
+    fn set_project(&mut self, index: usize, projects: &[Project]) {
+        self.project = index;
+        let path = &projects[index].path;
+        let base = git::toplevel(path).map(|_| git::branch(path).unwrap_or("HEAD".into()));
+        self.worktree = base.is_some().then(|| self.worktree.unwrap_or(false));
+        self.base = input(&base.unwrap_or_default());
+    }
+}
+
+pub enum Load {
+    Loading,
+    Failed(String),
+    Ready(Vec<diff::File>),
+}
+
+pub struct DiffView {
+    pub thread: Thread,
+    pub turns: Vec<Turn>,
+    /// Other threads work in the same folder.
+    pub shared: bool,
+    pub source: Source,
+    pub load: Load,
+    pub file: usize,
+    pub line: usize,
+    pub top: usize,
+    pub left: usize,
+    /// The other end of the selection.
+    pub anchor: Option<usize>,
+    pub comment: Option<TextArea<'static>>,
+    /// Rows of diff that fit on screen, as of the last draw.
+    pub height: usize,
+}
+
+impl DiffView {
+    pub fn current(&self) -> Option<&diff::File> {
+        match &self.load {
+            Load::Ready(files) => files.get(self.file),
+            _ => None,
+        }
+    }
+
+    pub fn selection(&self) -> std::ops::RangeInclusive<usize> {
+        let other = self.anchor.unwrap_or(self.line);
+        self.line.min(other)..=self.line.max(other)
+    }
+
+    fn move_line(&mut self, by: isize) {
+        let last = self
+            .current()
+            .map_or(0, |f| f.lines.len().saturating_sub(1));
+        self.line = self.line.saturating_add_signed(by).min(last);
+        self.scroll();
+    }
+
+    fn scroll(&mut self) {
+        let height = self.height.max(1);
+        self.top = self
+            .top
+            .clamp((self.line + 1).saturating_sub(height), self.line);
+    }
+
+    fn move_file(&mut self, by: isize) {
+        if let Load::Ready(files) = &self.load
+            && !files.is_empty()
+        {
+            self.file = step(self.file, by, files.len());
+            (self.line, self.top, self.left, self.anchor) = (0, 0, 0, None);
+        }
+    }
+}
+
+/// Results from work done in the background.
+enum Job {
+    Diff {
+        thread: String,
+        source: Source,
+        result: Result<Vec<diff::File>>,
+    },
+    Deleted {
+        thread: String,
+        result: Result<()>,
+    },
+}
+
+pub struct Notice {
+    pub text: String,
+    pub error: bool,
+    at: Instant,
+}
+
 pub struct App {
-    should_quit: bool,
+    db: Db,
+    cfg: Config,
+    screen: Screen,
+    pub projects: Vec<Project>,
+    pub threads: Vec<Thread>,
+    pub selected: Option<Sel>,
+    /// List snoozed and settled threads too.
+    pub show_all: bool,
+    /// What is searched for, and the threads whose prompts match.
+    pub filter: Option<(String, HashSet<String>)>,
+    pub modal: Option<Modal>,
+    pub notice: Option<Notice>,
+    pub comments: HashMap<String, Vec<Comment>>,
+    pub deleting: HashSet<String>,
+    jobs: (Sender<Job>, Receiver<Job>),
+    /// Someone is looking at our window.
+    viewed: bool,
+    /// Threads that needed the user at the last look, to ring once for each.
+    needing: HashSet<String>,
+    quit: bool,
 }
 
 impl App {
-    /// Draws and handles events until the user quits.
-    pub fn run(mut self, terminal: &mut DefaultTerminal) -> Result<()> {
-        while !self.should_quit {
-            terminal.draw(|frame| self.render(frame))?;
-            self.handle_event(&event::read()?);
+    pub fn new(db: Db, cfg: Config, screen: Screen) -> Result<Self> {
+        let selected = db.selected()?.map(Sel::Thread);
+        let mut app = Self {
+            db,
+            cfg,
+            screen,
+            projects: Vec::new(),
+            threads: Vec::new(),
+            selected,
+            show_all: false,
+            filter: None,
+            modal: None,
+            notice: None,
+            comments: HashMap::new(),
+            deleting: HashSet::new(),
+            jobs: mpsc::channel(),
+            viewed: true,
+            needing: HashSet::new(),
+            quit: false,
+        };
+        app.poll()?;
+        app.needing = app.needing_now();
+        Ok(app)
+    }
+
+    pub fn run(&mut self, terminal: &mut DefaultTerminal) -> Result<()> {
+        execute!(std::io::stdout(), EnableBracketedPaste)?;
+        let result = self.main_loop(terminal);
+        execute!(std::io::stdout(), DisableBracketedPaste)?;
+        result
+    }
+
+    fn main_loop(&mut self, terminal: &mut DefaultTerminal) -> Result<()> {
+        let mut polled = Instant::now();
+        let mut version = self.db.version()?;
+        while !self.quit {
+            terminal.draw(|f| ui::draw(f, self))?;
+            // One draw per batch of input, so holding a key down doesn't lag behind.
+            let mut wait = TICK;
+            while event::poll(wait)? {
+                wait = Duration::ZERO;
+                let event = event::read()?;
+                if let Err(e) = self.handle(event) {
+                    self.fail(&e);
+                }
+            }
+            while let Ok(job) = self.jobs.1.try_recv() {
+                if let Err(e) = self.finish(job) {
+                    self.fail(&e);
+                }
+            }
+            let now = self.db.version()?;
+            if now != version || polled.elapsed() >= POLL_INTERVAL {
+                version = now;
+                polled = Instant::now();
+                if let Err(e) = self.poll() {
+                    self.fail(&e);
+                }
+            }
+            if self
+                .notice
+                .as_ref()
+                .is_some_and(|n| n.at.elapsed() > NOTICE_TIME)
+            {
+                self.notice = None;
+            }
         }
         Ok(())
     }
 
-    fn render(&self, frame: &mut Frame) {
-        let block = Block::bordered()
-            .title(Line::from(" Agent Orchestrator ".bold()).centered())
-            .title_bottom(Line::from(" q: quit ").centered());
-        let body = Paragraph::new("Hello, ratatui!").centered().block(block);
-        frame.render_widget(body, frame.area());
+    pub fn close(&mut self) {
+        let _ = self.screen.zoom(false);
+        self.screen.close();
     }
 
-    fn handle_event(&mut self, event: &Event) {
-        if let Some(key) = event.as_key_press_event() {
-            self.handle_key(key);
+    fn say(&mut self, text: impl Into<String>) {
+        self.notice = Some(Notice {
+            text: text.into(),
+            error: false,
+            at: Instant::now(),
+        });
+    }
+
+    fn fail(&mut self, e: &color_eyre::Report) {
+        self.notice = Some(Notice {
+            text: format!("{e:#}"),
+            error: true,
+            at: Instant::now(),
+        });
+    }
+
+    // State
+
+    /// Compare with tmux, which knows what really runs, then show the result.
+    fn poll(&mut self) -> Result<()> {
+        let (panes, viewed) = self.screen.poll()?;
+        self.viewed = viewed;
+        for t in self.db.threads()? {
+            let pane = panes.iter().find(|p| p.thread.as_ref() == Some(&t.id));
+            match (&t.pane_id, pane) {
+                (Some(_), Some(p)) if p.dead => {
+                    self.screen.kill(&p.id)?;
+                    self.db.stopped(&t.id)?;
+                }
+                (None, Some(p)) if p.dead => self.screen.kill(&p.id)?,
+                // Started by an ao that didn't get to write it down.
+                (id, Some(p)) if id.as_ref() != Some(&p.id) => self.db.set_pane(&t.id, &p.id)?,
+                (Some(_), None) => self.db.stopped(&t.id)?,
+                _ => {}
+            }
+        }
+        self.db.wake(db::now())?;
+        self.refresh()?;
+        let needing = self.needing_now();
+        let shown = self.selected_thread().map(|t| t.id.clone());
+        let new = needing.difference(&self.needing);
+        if new
+            .into_iter()
+            .any(|id| !(self.viewed && shown.as_ref() == Some(id)))
+        {
+            // tmux marks the window, or passes it on to the terminal.
+            std::io::stdout().write_all(b"\x07")?;
+            std::io::stdout().flush()?;
+        }
+        self.needing = needing;
+        Ok(())
+    }
+
+    fn needing_now(&self) -> HashSet<String> {
+        let now = db::now();
+        let needing = self.threads.iter().filter(|t| t.needs_you(now));
+        needing.map(|t| t.id.clone()).collect()
+    }
+
+    /// Read everything again, and show the selected thread's agent.
+    fn refresh(&mut self) -> Result<()> {
+        let before = self.rows();
+        let at = before.iter().position(|r| self.is_selected(*r));
+        self.projects = self.db.projects()?;
+        self.threads = self.db.threads()?;
+        let now = db::now();
+        self.threads
+            .sort_by_key(|t| (t.rank(now), std::cmp::Reverse(t.updated_at)));
+        // When the selected thread left the list, take the one that moved into its place.
+        let rows = self.rows();
+        if !rows.iter().any(|r| self.is_selected(*r)) {
+            let at = at.unwrap_or(0);
+            let next = rows.iter().skip(at).chain(rows.iter().take(at).rev());
+            self.selected = next.filter_map(|r| self.sel(*r)).next();
+        }
+        self.show()
+    }
+
+    fn show(&mut self) -> Result<()> {
+        let thread = self.selected_thread().cloned();
+        let id = thread.as_ref().map(|t| t.id.as_str());
+        if self.db.selected()?.as_deref() != id {
+            self.db.set_selected(id)?;
+        }
+        // Swapping panes would end a zoom.
+        if !self.modal.as_ref().is_some_and(Modal::is_wide) {
+            self.screen
+                .show(thread.as_ref().and_then(|t| t.pane_id.as_deref()))?;
+            if self.viewed && thread.as_ref().is_some_and(|t| t.unread) {
+                let id = thread.map(|t| t.id).unwrap_or_default();
+                self.db.mark_read(&id)?;
+                for t in self.threads.iter_mut().filter(|t| t.id == id) {
+                    t.unread = false;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn is_visible(&self, t: &Thread) -> bool {
+        match &self.filter {
+            Some((text, hits)) if !text.is_empty() => {
+                let text = text.to_lowercase();
+                let has = |s: &str| s.to_lowercase().contains(&text);
+                let project = self.projects.iter().find(|p| p.id == t.project_id);
+                has(&t.title)
+                    || t.branch.as_deref().is_some_and(has)
+                    || project.is_some_and(|p| has(&p.name))
+                    || hits.contains(&t.id)
+            }
+            _ => self.show_all || t.lifecycle == Lifecycle::Active,
         }
     }
 
-    fn handle_key(&mut self, key: KeyEvent) {
-        match (key.modifiers, key.code) {
-            (_, KeyCode::Char('q') | KeyCode::Esc)
-            | (KeyModifiers::CONTROL, KeyCode::Char('c')) => self.should_quit = true,
+    pub fn rows(&self) -> Vec<Row> {
+        let searching = self
+            .filter
+            .as_ref()
+            .is_some_and(|(text, _)| !text.is_empty());
+        let mut rows = Vec::new();
+        for (i, p) in self.projects.iter().enumerate() {
+            let threads = self.threads.iter().enumerate();
+            let before = rows.len();
+            rows.extend(
+                threads
+                    .filter(|(_, t)| t.project_id == p.id && self.is_visible(t))
+                    .map(|(i, _)| Row::Thread(i)),
+            );
+            if rows.len() > before || !searching {
+                rows.insert(before, Row::Project(i));
+            }
+        }
+        rows
+    }
+
+    pub fn is_selected(&self, row: Row) -> bool {
+        match (&self.selected, row) {
+            (Some(Sel::Project(id)), Row::Project(i)) => {
+                self.projects[i].id == *id && self.sel(row).is_some()
+            }
+            (Some(Sel::Thread(id)), Row::Thread(i)) => self.threads[i].id == *id,
+            _ => false,
+        }
+    }
+
+    fn sel(&self, row: Row) -> Option<Sel> {
+        match row {
+            Row::Thread(i) => Some(Sel::Thread(self.threads[i].id.clone())),
+            Row::Project(i) => {
+                let id = self.projects[i].id;
+                let mut threads = self.threads.iter().filter(|t| t.project_id == id);
+                let empty = !threads.any(|t| self.is_visible(t));
+                empty.then_some(Sel::Project(id))
+            }
+        }
+    }
+
+    pub fn selected_thread(&self) -> Option<&Thread> {
+        let Some(Sel::Thread(id)) = &self.selected else {
+            return None;
+        };
+        self.threads.iter().find(|t| t.id == *id)
+    }
+
+    fn thread(&self) -> Result<Thread> {
+        let t = self
+            .selected_thread()
+            .ok_or_else(|| eyre!("no thread selected"))?;
+        if self.deleting.contains(&t.id) {
+            bail!("this thread is being deleted");
+        }
+        Ok(t.clone())
+    }
+
+    fn select(&mut self, sel: Sel) -> Result<()> {
+        self.selected = Some(sel);
+        self.show()
+    }
+
+    fn move_by(&mut self, by: isize) -> Result<()> {
+        let rows = self.rows();
+        let sels: Vec<Sel> = rows.iter().filter_map(|r| self.sel(*r)).collect();
+        if sels.is_empty() {
+            return Ok(());
+        }
+        let at = sels.iter().position(|s| Some(s) == self.selected.as_ref());
+        let to = at.map_or(0, |at| at.saturating_add_signed(by).min(sels.len() - 1));
+        self.select(sels[to].clone())
+    }
+
+    /// The next thread that needs the user, in any project.
+    fn next_needing(&mut self) -> Result<()> {
+        let now = db::now();
+        let rows = self.rows();
+        let at = rows.iter().position(|r| self.is_selected(*r)).unwrap_or(0);
+        let order = rows.iter().skip(at + 1).chain(rows.iter().take(at + 1));
+        let next = order.copied().find(|r| {
+            matches!(r, Row::Thread(i) if self.threads[*i].needs_you(now)
+                || self.threads[*i].status == Status::Interrupted)
+        });
+        match next.and_then(|r| self.sel(r)) {
+            Some(sel) => self.select(sel),
+            None => {
+                self.say("Nothing needs you");
+                Ok(())
+            }
+        }
+    }
+
+    // Keys
+
+    fn handle(&mut self, event: Event) -> Result<()> {
+        match event {
+            Event::Paste(text) => {
+                if let Some(input) = self.text_input() {
+                    // Terminals paste line breaks as carriage returns.
+                    input.insert_str(text.replace("\r\n", "\n").replace('\r', "\n"));
+                    self.update_search()?;
+                }
+                Ok(())
+            }
+            event => match event.as_key_press_event() {
+                Some(key) => self.handle_key(key),
+                None => Ok(()),
+            },
+        }
+    }
+
+    fn text_input(&mut self) -> Option<&mut TextArea<'static>> {
+        match self.modal.as_mut()? {
+            Modal::Search(i) | Modal::Rename(i) | Modal::AddProject(i) => Some(i),
+            Modal::Delete(d) => Some(&mut d.input),
+            Modal::Diff(d) => d.comment.as_mut(),
+            Modal::NewThread(f) => match f.field {
+                Field::Prompt => Some(&mut f.prompt),
+                Field::Branch => Some(&mut f.branch),
+                Field::Base => Some(&mut f.base),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    fn open(&mut self, modal: Modal) -> Result<()> {
+        self.screen.zoom(modal.is_wide())?;
+        self.modal = Some(modal);
+        Ok(())
+    }
+
+    fn close_modal(&mut self) -> Result<()> {
+        self.modal = None;
+        self.screen.zoom(false)?;
+        self.show()
+    }
+
+    fn handle_key(&mut self, key: KeyEvent) -> Result<()> {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        if ctrl && key.code == KeyCode::Char('c') {
+            if self.modal.is_some() {
+                self.filter = None;
+                return self.close_modal();
+            }
+            self.quit = true;
+            return Ok(());
+        }
+        match self.modal {
+            None => self.list_key(key),
+            Some(Modal::Help) => self.close_modal(),
+            Some(Modal::Search(_)) => self.search_key(key),
+            Some(Modal::Rename(_)) => self.rename_key(key),
+            Some(Modal::AddProject(_)) => self.project_key(key),
+            Some(Modal::Snooze) => self.snooze_key(key),
+            Some(Modal::NewThread(_)) => self.form_key(key),
+            Some(Modal::Delete(_)) => self.delete_key(key),
+            Some(Modal::Diff(_)) => self.diff_key(key),
+        }
+    }
+
+    fn list_key(&mut self, key: KeyEvent) -> Result<()> {
+        match key.code {
+            KeyCode::Char('q') => self.quit = true,
+            KeyCode::Char('j') | KeyCode::Down => self.move_by(1)?,
+            KeyCode::Char('k') | KeyCode::Up => self.move_by(-1)?,
+            KeyCode::Char('g') | KeyCode::Home => self.move_by(isize::MIN)?,
+            KeyCode::Char('G') | KeyCode::End => self.move_by(isize::MAX)?,
+            KeyCode::Tab => self.next_needing()?,
+            KeyCode::Enter => self.enter()?,
+            KeyCode::Esc if self.filter.is_some() => {
+                self.filter = None;
+                self.refresh()?;
+            }
+            KeyCode::Char('n') => self.new_thread()?,
+            KeyCode::Char('a') => {
+                let here = std::env::current_dir()?.to_string_lossy().into_owned();
+                let path = git::toplevel(&here).unwrap_or(here);
+                self.open(Modal::AddProject(input(&path)))?;
+            }
+            KeyCode::Char('r') => {
+                let t = self.thread()?;
+                if t.pane_id.is_some() {
+                    bail!("it is already running");
+                }
+                self.launch(&t)?;
+            }
+            KeyCode::Char('x') => {
+                let t = self.thread()?;
+                self.stop(&t)?;
+            }
+            KeyCode::Char('R') => {
+                let title = self.thread()?.title;
+                self.open(Modal::Rename(input(&title)))?;
+            }
+            KeyCode::Char('s') => self.settle()?,
+            KeyCode::Char('z') => {
+                let t = self.thread()?;
+                if t.lifecycle == Lifecycle::Snoozed {
+                    self.db.activate(&t.id)?;
+                    self.refresh()?;
+                } else {
+                    self.open(Modal::Snooze)?;
+                }
+            }
+            KeyCode::Char('v') => {
+                self.show_all = !self.show_all;
+                self.refresh()?;
+            }
+            KeyCode::Char('/') => {
+                let text = self.filter.take().map(|(text, _)| text).unwrap_or_default();
+                self.open(Modal::Search(input(&text)))?;
+                self.update_search()?;
+            }
+            KeyCode::Char('D') => self.delete()?,
+            KeyCode::Char('d') => self.open_diff()?,
+            KeyCode::Char('l') => {
+                let t = self.thread()?;
+                let dir = git::toplevel(&t.cwd)
+                    .ok_or_else(|| eyre!("{} is not in a git repository", t.cwd))?;
+                self.screen.popup(&dir, &["lazygit"])?;
+            }
+            KeyCode::Char('?') => self.open(Modal::Help)?,
             _ => {}
+        }
+        Ok(())
+    }
+
+    // Threads
+
+    fn enter(&mut self) -> Result<()> {
+        if let Some(Sel::Project(_)) = self.selected {
+            return self.new_thread();
+        }
+        let t = self.thread()?;
+        if t.pane_id.is_none() {
+            self.launch(&t)?;
+        }
+        self.screen.focus_agent()
+    }
+
+    fn launch(&mut self, t: &Thread) -> Result<()> {
+        let project = self.db.project_of(&t.id)?;
+        // A new worktree doesn't exist yet.
+        let cwd = if t.needs_setup { &project.path } else { &t.cwd };
+        if !Path::new(cwd).is_dir() {
+            bail!("{cwd} no longer exists");
+        }
+        self.db.launching(&t.id)?;
+        match self.screen.start(&t.id, &t.title, cwd) {
+            Ok(pane) => self.db.set_pane(&t.id, &pane)?,
+            Err(e) => {
+                self.db.stopped(&t.id)?;
+                return Err(e);
+            }
+        }
+        self.selected = Some(Sel::Thread(t.id.clone()));
+        self.refresh()
+    }
+
+    fn stop(&mut self, t: &Thread) -> Result<()> {
+        if let Some(pane) = &t.pane_id {
+            self.screen.kill(pane)?;
+            self.db.end_turn(&t.id, Status::Stopped, None)?;
+        }
+        self.db.mark_read(&t.id)?;
+        self.db.stopped(&t.id)?;
+        self.refresh()
+    }
+
+    fn settle(&mut self) -> Result<()> {
+        let t = self.thread()?;
+        if t.lifecycle == Lifecycle::Settled {
+            self.db.activate(&t.id)?;
+            return self.refresh();
+        }
+        if matches!(
+            t.status,
+            Status::Working | Status::Waiting | Status::Starting
+        ) {
+            bail!("the agent is still busy: stop it with x first");
+        }
+        self.db.settle(&t.id)?;
+        self.stop(&t)?;
+        self.say(format!("Settled \"{}\"", t.title));
+        Ok(())
+    }
+
+    fn rename_key(&mut self, key: KeyEvent) -> Result<()> {
+        let Some(Modal::Rename(field)) = &mut self.modal else {
+            return Ok(());
+        };
+        match key.code {
+            KeyCode::Esc => self.close_modal(),
+            KeyCode::Enter => {
+                let title = text(field);
+                let id = self.thread()?.id;
+                if !title.is_empty() {
+                    self.db.rename(&id, &title)?;
+                }
+                self.close_modal()?;
+                self.refresh()
+            }
+            _ => {
+                field.input(key);
+                Ok(())
+            }
+        }
+    }
+
+    fn snooze_key(&mut self, key: KeyEvent) -> Result<()> {
+        let KeyCode::Char(c) = key.code else {
+            return self.close_modal();
+        };
+        let until = snooze_options()?.into_iter().find(|o| o.0 == c);
+        self.close_modal()?;
+        if let Some((_, label, until)) = until {
+            let t = self.thread()?;
+            self.db.snooze(&t.id, until)?;
+            self.say(format!("Snoozed for {label}"));
+            self.refresh()?;
+        }
+        Ok(())
+    }
+
+    fn search_key(&mut self, key: KeyEvent) -> Result<()> {
+        let Some(Modal::Search(field)) = &mut self.modal else {
+            return Ok(());
+        };
+        match key.code {
+            KeyCode::Esc => {
+                self.filter = None;
+                self.close_modal()?;
+                self.refresh()
+            }
+            KeyCode::Enter => {
+                // Keep the matches listed; esc in the list brings the others back.
+                self.filter = self.filter.take().filter(|(text, _)| !text.is_empty());
+                self.close_modal()
+            }
+            KeyCode::Down => self.move_by(1),
+            KeyCode::Up => self.move_by(-1),
+            _ => {
+                field.input(key);
+                self.update_search()
+            }
+        }
+    }
+
+    fn update_search(&mut self) -> Result<()> {
+        if let Some(Modal::Search(field)) = &self.modal {
+            let text = text(field);
+            let hits = if text.is_empty() {
+                HashSet::new()
+            } else {
+                self.db.search_prompts(&text)?
+            };
+            self.filter = Some((text, hits));
+            self.refresh()?;
+        }
+        Ok(())
+    }
+
+    // Projects and new threads
+
+    fn project_key(&mut self, key: KeyEvent) -> Result<()> {
+        let Some(Modal::AddProject(field)) = &mut self.modal else {
+            return Ok(());
+        };
+        match key.code {
+            KeyCode::Esc => self.close_modal(),
+            KeyCode::Enter => {
+                let path = std::fs::canonicalize(config::expand_home(&text(field)))
+                    .ok()
+                    .filter(|p| p.is_dir())
+                    .ok_or_else(|| eyre!("there is no such folder"))?;
+                let name = path.file_name().unwrap_or(path.as_os_str());
+                let id = self
+                    .db
+                    .add_project(&name.to_string_lossy(), &path.to_string_lossy())?;
+                self.close_modal()?;
+                self.selected = Some(Sel::Project(id));
+                self.refresh()
+            }
+            _ => {
+                field.input(key);
+                Ok(())
+            }
+        }
+    }
+
+    fn new_thread(&mut self) -> Result<()> {
+        if self.projects.is_empty() {
+            bail!("add a project first, with a");
+        }
+        let project_id = match &self.selected {
+            Some(Sel::Project(id)) => Some(*id),
+            _ => self.selected_thread().map(|t| t.project_id),
+        };
+        let index = self.projects.iter().position(|p| Some(p.id) == project_id);
+        let mut form = Form {
+            field: Field::Prompt,
+            project: 0,
+            mode: self.cfg.mode,
+            worktree: None,
+            prompt: input(""),
+            branch: input(""),
+            base: input(""),
+            error: None,
+        };
+        form.set_project(index.unwrap_or(0), &self.projects);
+        self.open(Modal::NewThread(Box::new(form)))
+    }
+
+    fn form_key(&mut self, key: KeyEvent) -> Result<()> {
+        let Some(Modal::NewThread(form)) = &mut self.modal else {
+            return Ok(());
+        };
+        let new_line = key.code == KeyCode::Enter
+            && key
+                .modifiers
+                .intersects(KeyModifiers::ALT | KeyModifiers::SHIFT)
+            || key.code == KeyCode::Char('j') && key.modifiers == KeyModifiers::CONTROL;
+        let side = match key.code {
+            KeyCode::Left => -1,
+            KeyCode::Right | KeyCode::Char(' ') => 1,
+            _ => 0,
+        };
+        match (key.code, form.field) {
+            (KeyCode::Esc, _) => return self.close_modal(),
+            (KeyCode::Tab, _) => form.step(1),
+            (KeyCode::BackTab, _) => form.step(-1),
+            (_, Field::Prompt) if new_line => form.prompt.insert_newline(),
+            (KeyCode::Enter, _) => {
+                if let Err(e) = self.create() {
+                    let Some(Modal::NewThread(form)) = &mut self.modal else {
+                        return Err(e);
+                    };
+                    form.error = Some(format!("{e:#}"));
+                }
+            }
+            (_, Field::Prompt) => drop(form.prompt.input(key)),
+            (_, Field::Branch) => drop(form.branch.input(key)),
+            (_, Field::Base) => drop(form.base.input(key)),
+            (KeyCode::Up, _) => form.step(-1),
+            (KeyCode::Down, _) => form.step(1),
+            (_, Field::Project) if side != 0 => {
+                let index = step(form.project, side, self.projects.len());
+                form.set_project(index, &self.projects);
+            }
+            (_, Field::Mode) if side != 0 => {
+                let at = Mode::ALL.iter().position(|m| *m == form.mode).unwrap_or(0);
+                form.mode = Mode::ALL[step(at, side, Mode::ALL.len())];
+            }
+            (_, Field::Place) if side != 0 => form.worktree = form.worktree.map(|w| !w),
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// Create the thread the form describes, and start it.
+    fn create(&mut self) -> Result<()> {
+        let Some(Modal::NewThread(form)) = &self.modal else {
+            return Ok(());
+        };
+        let project = &self.projects[form.project];
+        let prompt = form.prompt.lines().join("\n").trim().to_string();
+        let title = db::title_from(&prompt);
+        let (mut cwd, mut branch, mut base) = (project.path.clone(), None, None);
+        if form.worktree == Some(true) {
+            let top = git::toplevel(&project.path)
+                .ok_or_else(|| eyre!("{} is not in a git repository", project.path))?;
+            let name = Some(text(&form.branch))
+                .filter(|b| !b.is_empty())
+                .or_else(|| title.as_deref().and_then(slug))
+                .unwrap_or_else(|| format!("thread-{}", &uuid::Uuid::new_v4().to_string()[..4]));
+            let from = text(&form.base);
+            git::check_worktree(&top, &name, &from)?;
+            cwd = git::worktree_path(&top, &name);
+            (branch, base) = (Some(name), Some(from));
+        }
+        let id = self.db.add_thread(&NewThread {
+            project_id: project.id,
+            title: title
+                .as_deref()
+                .or(branch.as_deref())
+                .unwrap_or("new thread"),
+            mode: form.mode,
+            cwd: &cwd,
+            branch: branch.as_deref(),
+            base_ref: base.as_deref(),
+            owns_worktree: branch.is_some(),
+            prompt: (!prompt.is_empty()).then_some(prompt.as_str()),
+        })?;
+        self.close_modal()?;
+        let t = self
+            .db
+            .thread(&id)?
+            .ok_or_else(|| eyre!("the thread is gone"))?;
+        self.selected = Some(Sel::Thread(id));
+        self.launch(&t)?;
+        self.screen.focus_agent()
+    }
+
+    // Deleting
+
+    fn delete(&mut self) -> Result<()> {
+        if let Some(Sel::Project(id)) = self.selected {
+            if self.threads.iter().any(|t| t.project_id == id) {
+                bail!("it still has snoozed or settled threads: press v to list them");
+            }
+            self.db.delete_project(id)?;
+            self.say("Removed the project from the list; its files are untouched");
+            return self.refresh();
+        }
+        let thread = self.thread()?;
+        let mut losses = Vec::new();
+        if thread.owns_worktree && Path::new(&thread.cwd).exists() {
+            let branch = thread.branch.as_deref().unwrap_or("HEAD");
+            losses = git::losses(&thread.cwd, branch)
+                .unwrap_or_else(|e| vec![format!("unknown: could not check the worktree ({e})")]);
+        }
+        self.open(Modal::Delete(Box::new(Delete {
+            thread,
+            losses,
+            input: input(""),
+        })))
+    }
+
+    fn delete_key(&mut self, key: KeyEvent) -> Result<()> {
+        let Some(Modal::Delete(d)) = &mut self.modal else {
+            return Ok(());
+        };
+        let confirmed = if d.losses.is_empty() {
+            key.code == KeyCode::Char('y')
+        } else {
+            key.code == KeyCode::Enter && text(&d.input) == "delete"
+        };
+        if !confirmed {
+            if key.code == KeyCode::Esc || d.losses.is_empty() {
+                return self.close_modal();
+            }
+            if key.code != KeyCode::Enter {
+                d.input.input(key);
+            }
+            return Ok(());
+        }
+        let t = d.thread.clone();
+        self.close_modal()?;
+        let project = self.db.project_of(&t.id)?;
+        self.stop(&t)?;
+        self.deleting.insert(t.id.clone());
+        let done = self.jobs.0.clone();
+        // Removing a big worktree takes a while.
+        std::thread::spawn(move || {
+            let result = delete_files(&t, &project);
+            let thread = t.id;
+            let _ = done.send(Job::Deleted { thread, result });
+        });
+        Ok(())
+    }
+
+    // Diffs
+
+    fn open_diff(&mut self) -> Result<()> {
+        let thread = self.thread()?;
+        if git::toplevel(&thread.cwd).is_none() {
+            bail!("{} is not in a git repository", thread.cwd);
+        }
+        let turns = self.db.turns(&thread.id)?;
+        let mut others = self.threads.iter().filter(|t| t.id != thread.id);
+        let shared = others.any(|t| t.cwd == thread.cwd);
+        self.open(Modal::Diff(Box::new(DiffView {
+            thread,
+            turns,
+            shared,
+            source: Source::Uncommitted,
+            load: Load::Loading,
+            file: 0,
+            line: 0,
+            top: 0,
+            left: 0,
+            anchor: None,
+            comment: None,
+            height: 0,
+        })))?;
+        self.load_diff(Source::Uncommitted);
+        Ok(())
+    }
+
+    fn load_diff(&mut self, source: Source) {
+        let Some(Modal::Diff(d)) = &mut self.modal else {
+            return;
+        };
+        d.source = source;
+        d.load = Load::Loading;
+        (d.file, d.line, d.top, d.left, d.anchor) = (0, 0, 0, 0, None);
+        let (t, turns, done) = (d.thread.clone(), d.turns.clone(), self.jobs.0.clone());
+        std::thread::spawn(move || {
+            let result = diff::load(&t, &turns, source);
+            let thread = t.id;
+            let _ = done.send(Job::Diff {
+                thread,
+                source,
+                result,
+            });
+        });
+    }
+
+    fn diff_key(&mut self, key: KeyEvent) -> Result<()> {
+        let Some(Modal::Diff(d)) = &mut self.modal else {
+            return Ok(());
+        };
+        if let Some(field) = &mut d.comment {
+            match key.code {
+                KeyCode::Esc => d.comment = None,
+                KeyCode::Enter if key.modifiers.is_empty() => {
+                    let comment = field.lines().join("\n").trim().to_string();
+                    d.comment = None;
+                    self.add_comment(comment);
+                }
+                KeyCode::Enter => field.insert_newline(),
+                _ => drop(field.input(key)),
+            }
+            return Ok(());
+        }
+        let page = (d.height / 2).max(1) as isize;
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let last_turn = d.turns.len().saturating_sub(1);
+        match key.code {
+            KeyCode::Esc if d.anchor.is_some() => d.anchor = None,
+            KeyCode::Esc | KeyCode::Char('q') => return self.close_modal(),
+            KeyCode::Char('d') if ctrl => d.move_line(page),
+            KeyCode::Char('u') if ctrl => d.move_line(-page),
+            KeyCode::PageDown => d.move_line(page * 2),
+            KeyCode::PageUp => d.move_line(-page * 2),
+            KeyCode::Char('j') | KeyCode::Down => d.move_line(1),
+            KeyCode::Char('k') | KeyCode::Up => d.move_line(-1),
+            KeyCode::Char('g') | KeyCode::Home => d.move_line(isize::MIN),
+            KeyCode::Char('G') | KeyCode::End => d.move_line(isize::MAX),
+            KeyCode::Char('h') | KeyCode::Left => d.left = d.left.saturating_sub(8),
+            KeyCode::Char('l') | KeyCode::Right => d.left += 8,
+            KeyCode::Char('J') | KeyCode::Tab => d.move_file(1),
+            KeyCode::Char('K') | KeyCode::BackTab => d.move_file(-1),
+            KeyCode::Char('v') => {
+                d.anchor = d.anchor.is_none().then_some(d.line);
+            }
+            KeyCode::Char('1') => self.load_diff(Source::Uncommitted),
+            KeyCode::Char('2') => self.load_diff(Source::Turn(last_turn)),
+            KeyCode::Char('3') => self.load_diff(Source::Branch),
+            KeyCode::Char('r') => {
+                let source = d.source;
+                self.load_diff(source);
+            }
+            KeyCode::Char('[') => {
+                if let Source::Turn(i @ 1..) = d.source {
+                    self.load_diff(Source::Turn(i - 1));
+                }
+            }
+            KeyCode::Char(']') => {
+                if let Source::Turn(i) = d.source
+                    && i < last_turn
+                {
+                    self.load_diff(Source::Turn(i + 1));
+                }
+            }
+            KeyCode::Char('c') if d.current().is_some_and(|f| !f.lines.is_empty()) => {
+                d.comment = Some(input(""));
+            }
+            KeyCode::Char('x') => self.remove_comment(),
+            KeyCode::Char('S') => self.send_comments()?,
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn add_comment(&mut self, text: String) {
+        let Some(Modal::Diff(d)) = &mut self.modal else {
+            return;
+        };
+        let rows = d.selection();
+        if let Some(file) = d.current().filter(|_| !text.is_empty()) {
+            let comment = Comment {
+                source: d.source,
+                path: file.path.clone(),
+                quote: file.lines[rows.clone()].to_vec(),
+                rows,
+                text,
+            };
+            let id = d.thread.id.clone();
+            d.anchor = None;
+            self.comments.entry(id).or_default().push(comment);
+        }
+    }
+
+    /// Remove the comments on the current line.
+    fn remove_comment(&mut self) {
+        if let Some(Modal::Diff(d)) = &self.modal
+            && let Some(file) = d.current()
+            && let Some(comments) = self.comments.get_mut(&d.thread.id)
+        {
+            comments.retain(|c| !(c.is_on(d.source, file) && c.rows.contains(&d.line)));
+        }
+    }
+
+    /// Put the comments in the agent's input box. The user sends them, as there may be a
+    /// half-written prompt in it.
+    fn send_comments(&mut self) -> Result<()> {
+        let Some(Modal::Diff(d)) = &self.modal else {
+            return Ok(());
+        };
+        let id = d.thread.id.clone();
+        let comments = self.comments.get(&id).filter(|c| !c.is_empty());
+        let message = diff::message(comments.ok_or_else(|| eyre!("no comments yet: c adds one"))?);
+        // The thread may have changed since the diff was opened.
+        let t = self
+            .db
+            .thread(&id)?
+            .ok_or_else(|| eyre!("the thread is gone"))?;
+        let Some(pane) = t.pane_id else {
+            bail!("the agent isn't running: go back and resume it first");
+        };
+        if matches!(t.status, Status::Waiting | Status::Starting) {
+            bail!("the agent is asking something: answer it first");
+        }
+        self.close_modal()?;
+        self.screen.paste(&pane, &message)?;
+        self.screen.focus_agent()?;
+        self.comments.remove(&id);
+        self.say("Comments are in the input box: press enter there to send");
+        Ok(())
+    }
+
+    fn finish(&mut self, job: Job) -> Result<()> {
+        match job {
+            Job::Diff {
+                thread,
+                source,
+                result,
+            } => {
+                // The user may have moved on to another diff.
+                if let Some(Modal::Diff(d)) = &mut self.modal
+                    && d.thread.id == thread
+                    && d.source == source
+                {
+                    d.load = match result {
+                        Ok(files) => Load::Ready(files),
+                        Err(e) => Load::Failed(format!("{e:#}")),
+                    };
+                }
+                Ok(())
+            }
+            Job::Deleted { thread, result } => {
+                self.deleting.remove(&thread);
+                result?;
+                self.db.delete_thread(&thread)?;
+                self.comments.remove(&thread);
+                self.refresh()
+            }
         }
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use ratatui::{Terminal, backend::TestBackend};
-
-    #[test]
-    fn renders_title() {
-        let mut terminal = Terminal::new(TestBackend::new(40, 5)).unwrap();
-        terminal.draw(|frame| App::default().render(frame)).unwrap();
-        let screen = terminal.backend().to_string();
-        assert!(screen.contains("Agent Orchestrator"), "{screen}");
+fn delete_files(t: &Thread, project: &Project) -> Result<()> {
+    let Some(top) = git::toplevel(&project.path) else {
+        if t.owns_worktree && Path::new(&t.cwd).exists() {
+            bail!("{} is no longer a git repository", project.path);
+        }
+        return Ok(());
+    };
+    if let (true, Some(branch)) = (t.owns_worktree, &t.branch) {
+        git::remove_worktree(&top, &t.cwd, branch)?;
     }
+    git::forget(&top, &t.id);
+    Ok(())
+}
 
-    #[test]
-    fn only_quit_keys_quit() {
-        let mut app = App::default();
-        app.handle_key(KeyCode::Char('x').into());
-        assert!(!app.should_quit);
-        app.handle_key(KeyCode::Char('q').into());
-        assert!(app.should_quit);
-    }
+/// Key, label, and when the thread comes back.
+pub fn snooze_options() -> Result<Vec<(char, &'static str, i64)>> {
+    let now = jiff::ZonedDateTime::now();
+    let morning = |days: i64| -> Result<i64> {
+        let day = now.date().checked_add(jiff::Span::new().days(days))?;
+        let at = day
+            .at(9, 0, 0, 0)
+            .to_zoned_datetime(now.time_zone().clone())?;
+        Ok(at.timestamp().as_second())
+    };
+    let to_monday = 7 - i64::from(now.weekday().to_monday_zero_offset());
+    let now = now.timestamp().as_second();
+    Ok(vec![
+        ('1', "1 hour", now + 3600),
+        ('2', "3 hours", now + 3 * 3600),
+        ('3', "until tomorrow 09:00", morning(1)?),
+        ('4', "until Monday 09:00", morning(to_monday)?),
+    ])
+}
+
+/// The next index in a list that wraps around.
+fn step(at: usize, by: isize, len: usize) -> usize {
+    (at as isize + by).rem_euclid(len as isize) as usize
+}
+
+fn input(text: &str) -> TextArea<'static> {
+    let mut area = TextArea::default();
+    area.insert_str(text);
+    area.set_cursor_line_style(ratatui::style::Style::default());
+    area
+}
+
+/// A one-line field's text.
+fn text(area: &TextArea) -> String {
+    area.lines().join(" ").trim().to_string()
+}
+
+/// A branch name from a title: its first few words.
+fn slug(title: &str) -> Option<String> {
+    let words: Vec<String> = title
+        .to_lowercase()
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .take(5)
+        .map(String::from)
+        .collect();
+    (!words.is_empty()).then(|| words.join("-"))
 }

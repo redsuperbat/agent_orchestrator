@@ -1,0 +1,577 @@
+//! Runs the built program in a tmux server of its own, with a script in place of Claude, and
+//! checks what is on screen and in the project's folder.
+
+use std::{
+    path::Path,
+    process::Command,
+    sync::atomic::{AtomicU32, Ordering},
+    time::{Duration, Instant},
+};
+use tempfile::TempDir;
+
+const AO: &str = env!("CARGO_BIN_EXE_ao");
+
+struct Tmux {
+    socket: String,
+    dir: TempDir,
+}
+
+impl Drop for Tmux {
+    fn drop(&mut self) {
+        let _ = self.command(&["kill-server"]).output();
+    }
+}
+
+impl Tmux {
+    /// A shell in a git repository, in a 120x40 window.
+    fn shell() -> Self {
+        static COUNT: AtomicU32 = AtomicU32::new(0);
+        let n = COUNT.fetch_add(1, Ordering::Relaxed);
+        let t = Self {
+            socket: format!("ao-test-{}-{n}", std::process::id()),
+            dir: tempfile::tempdir().unwrap(),
+        };
+        std::fs::create_dir(t.path("repo")).unwrap();
+        std::fs::create_dir(t.path("home")).unwrap();
+        let fake = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-claude");
+        t.configure(&format!(
+            "claude = {fake:?}\npost_create = [\"echo ready > setup.txt\"]\n"
+        ));
+        t.git(&["init", "-q", "-b", "main"]);
+        t.git(&["commit", "-qm", "first", "--allow-empty"]);
+        let home = format!("AO_HOME={}", t.path("home"));
+        let repo = t.path("repo");
+        let mut args = vec!["new-session", "-d", "-s", "main", "-x", "120", "-y", "40"];
+        args.extend(["-c", &repo, "-e", &home, "sh"]);
+        assert!(t.command(&args).status().unwrap().success());
+        t
+    }
+
+    /// The same, with ao running and the repository added.
+    fn start() -> Self {
+        let t = Self::shell();
+        t.open();
+        t.sees("No projects yet");
+        t.keys(&["a"]);
+        t.sees("Add a project");
+        // The current folder is filled in already.
+        t.keys(&["Enter"]);
+        t.sees(" repo");
+        t
+    }
+
+    fn open(&self) {
+        self.keys(&[AO, "Enter"]);
+        self.sees("? keys");
+    }
+
+    fn configure(&self, text: &str) {
+        std::fs::write(self.path("home/config.toml"), text).unwrap();
+    }
+
+    fn path(&self, name: &str) -> String {
+        let dir = self.dir.path().canonicalize().unwrap();
+        dir.join(name).to_str().unwrap().into()
+    }
+
+    fn write(&self, name: &str, text: &[u8]) {
+        std::fs::write(Path::new(&self.path("repo")).join(name), text).unwrap();
+    }
+
+    fn git(&self, args: &[&str]) -> String {
+        let out = Command::new("git")
+            .args(["-C", &self.path("repo")])
+            .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+            .args(["-c", "commit.gpgsign=false"])
+            .args(["-c", "core.hooksPath=/dev/null"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{args:?}: {out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    }
+
+    fn command(&self, args: &[&str]) -> Command {
+        let mut c = Command::new("tmux");
+        c.args(["-L", &self.socket, "-f", "/dev/null"]).args(args);
+        c.env_remove("TMUX").env_remove("TMUX_PANE");
+        c
+    }
+
+    fn run(&self, args: &[&str]) -> String {
+        let out = self.command(args).output().unwrap();
+        String::from_utf8_lossy(&out.stdout).trim_end().to_string()
+    }
+
+    /// Press keys in the sidebar, the window's first pane.
+    fn keys(&self, keys: &[&str]) {
+        let mut args = vec!["send-keys", "-t", "main:0.0"];
+        args.extend(keys);
+        self.run(&args);
+    }
+
+    fn type_text(&self, text: &str) {
+        self.keys(&["-l", text]);
+    }
+
+    /// Type a line into the agent beside the sidebar.
+    fn tell(&self, text: &str) {
+        self.run(&["send-keys", "-t", "main:0.1", text, "Enter"]);
+    }
+
+    fn panes(&self) -> usize {
+        self.run(&["list-panes", "-t", "main:0"]).lines().count()
+    }
+
+    /// Wait until the sidebar and the pane beside it look right.
+    #[track_caller]
+    fn wait(&self, what: &str, done: impl Fn(&str, &str) -> bool) {
+        let capture = |pane| self.run(&["capture-pane", "-p", "-t", pane]);
+        let start = Instant::now();
+        loop {
+            let (left, right) = (capture("main:0.0"), capture("main:0.1"));
+            if done(&left, &right) {
+                return;
+            }
+            if start.elapsed() > Duration::from_secs(15) {
+                panic!("no {what}\n{left}\n-----\n{right}");
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    #[track_caller]
+    fn sees(&self, text: &str) {
+        self.wait(text, |left, _| left.contains(text));
+    }
+
+    #[track_caller]
+    fn misses(&self, text: &str) {
+        self.wait(&format!("end to {text}"), |left, _| !left.contains(text));
+    }
+
+    #[track_caller]
+    fn agent_says(&self, text: &str) {
+        self.wait(text, |_, right| right.contains(text));
+    }
+
+    /// Start a thread and wait for its first answer.
+    #[track_caller]
+    fn thread(&self, prompt: &str) {
+        self.begin(prompt);
+        self.agent_says(&format!("did {prompt}"));
+        self.sees(&format!("✓ {prompt}"));
+    }
+
+    #[track_caller]
+    fn begin(&self, prompt: &str) {
+        self.keys(&["n"]);
+        self.sees("New thread");
+        self.type_text(prompt);
+        self.keys(&["Enter"]);
+        self.misses("New thread");
+    }
+}
+
+/// Whether the texts appear from top to bottom.
+fn in_order(screen: &str, texts: &[&str]) -> bool {
+    let at: Vec<_> = texts.iter().map(|t| screen.find(t)).collect();
+    at.iter().all(Option::is_some) && at.is_sorted()
+}
+
+// Starting and stopping
+
+#[test]
+fn needs_tmux() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = Command::new(AO)
+        .env("AO_HOME", dir.path())
+        .env_remove("TMUX")
+        .env_remove("TMUX_PANE")
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("start it inside a tmux session"));
+}
+
+#[test]
+fn config_typos_are_reported() {
+    let t = Tmux::shell();
+    t.configure("sidebar_widht = 3\n");
+    t.keys(&[AO, "Enter"]);
+    t.sees("sidebar_widht");
+    t.sees("config.toml");
+}
+
+#[test]
+fn only_one_sidebar_runs() {
+    let t = Tmux::start();
+    let home = format!("AO_HOME={}", t.path("home"));
+    t.run(&["new-window", "-n", "second", "-e", &home, "sh"]);
+    t.run(&["send-keys", "-t", "main:second", AO, "Enter"]);
+    t.wait("refusal", |_, _| {
+        t.run(&["capture-pane", "-p", "-t", "main:second"])
+            .contains("already running")
+    });
+}
+
+#[test]
+fn agents_survive_switching_and_quitting() {
+    let t = Tmux::start();
+    t.thread("alpha");
+    t.thread("beta");
+    t.keys(&["G"]);
+    t.agent_says("did alpha");
+    t.keys(&["g"]);
+    t.agent_says("did beta");
+
+    t.keys(&["q"]);
+    t.wait("sidebar gone", |_, _| t.panes() == 1);
+    t.open();
+    // The same process: it still shows how it started.
+    t.wait("beta", |_, right| {
+        right.contains("fake startup") && right.contains("did beta")
+    });
+    t.tell("gamma");
+    t.agent_says("did gamma");
+}
+
+#[test]
+fn a_killed_sidebar_recovers() {
+    let t = Tmux::start();
+    t.thread("alpha");
+    let shell = t.run(&["display", "-p", "-t", "main:0.0", "#{pane_pid}"]);
+    let killed = Command::new("pkill").args(["-KILL", "-P", &shell]).status();
+    assert!(killed.unwrap().success());
+    std::thread::sleep(Duration::from_millis(300));
+    t.keys(&["stty sane; clear", "Enter"]);
+    t.open();
+    t.wait("alpha", |_, right| {
+        right.contains("fake startup") && right.contains("did alpha")
+    });
+    assert_eq!(t.panes(), 2);
+}
+
+#[test]
+fn closing_the_agents_pane_stops_the_thread() {
+    let t = Tmux::start();
+    t.thread("alpha");
+    t.run(&["kill-pane", "-t", "main:0.1"]);
+    t.sees("○ alpha");
+    t.agent_says("Press enter to resume");
+    t.agent_says("answer to alpha");
+    assert_eq!(t.panes(), 2);
+}
+
+// Status
+
+#[test]
+fn status_follows_the_agent() {
+    let t = Tmux::start();
+    t.begin("ask alpha");
+    t.sees("! ask alpha");
+    t.tell("yes");
+    t.sees("✓ ask alpha");
+    t.tell("stop now");
+    t.sees("⊘ ask alpha");
+
+    t.tell("/exit");
+    t.sees("○ ask alpha");
+    t.keys(&["Enter"]);
+    t.agent_says("fake resume");
+    t.sees("● ask alpha");
+
+    t.tell("/crash");
+    t.agent_says("exit status: 3");
+    t.sees("✕ ask alpha");
+    t.tell("");
+    t.sees("○ ask alpha");
+}
+
+#[test]
+fn threads_that_need_you_come_first_and_ring() {
+    let t = Tmux::start();
+    t.thread("idle");
+    t.keys(&["x"]);
+    t.sees("○ idle");
+    t.begin("wait busy");
+    t.begin("ask me");
+    t.wait("order", |left, _| {
+        in_order(left, &["! ask me", "wait busy", "○ idle"])
+    });
+    t.keys(&["G"]);
+    t.agent_says("Press enter to resume");
+    t.keys(&["Tab"]);
+    t.agent_says("allow?");
+    let bell = t.run(&["display", "-p", "-t", "main:0", "#{window_bell_flag}"]);
+    assert_eq!(bell, "1");
+}
+
+#[test]
+fn the_hook_is_silent_whatever_it_gets() {
+    let dir = tempfile::tempdir().unwrap();
+    for thread in [None, Some("unknown")] {
+        let mut c = Command::new(AO);
+        c.arg("hook").env("AO_HOME", dir.path());
+        if let Some(thread) = thread {
+            c.env("AO_THREAD_ID", thread);
+        }
+        // The child reads an empty stdin.
+        let out = c.stdin(std::process::Stdio::null()).output().unwrap();
+        assert!(out.status.success());
+        assert!(out.stdout.is_empty() && out.stderr.is_empty());
+    }
+}
+
+// Organizing threads
+
+#[test]
+fn settling_hides_a_thread_until_it_is_wanted() {
+    let t = Tmux::start();
+    t.thread("alpha");
+    t.begin("wait beta");
+    t.keys(&["s"]);
+    t.sees("still busy");
+    t.write("go", b"");
+    t.sees("✓ wait beta");
+    t.keys(&["s"]);
+    t.misses("✓ wait beta");
+    t.sees("0 snoozed · 1 settled");
+
+    t.keys(&["v"]);
+    t.sees("· wait beta");
+    t.keys(&["G", "Enter"]);
+    t.agent_says("fake resume");
+    t.keys(&["v"]);
+    t.sees("● wait beta");
+}
+
+#[test]
+fn a_snoozed_thread_wakes_when_it_is_done() {
+    let t = Tmux::start();
+    t.begin("wait alpha");
+    t.keys(&["z"]);
+    t.sees("until tomorrow 09:00");
+    t.keys(&["1"]);
+    t.sees("1 snoozed · 0 settled");
+    t.misses("wait alpha");
+    t.write("go", b"");
+    t.sees("✓ wait alpha");
+}
+
+#[test]
+fn search_finds_old_prompts_in_settled_threads() {
+    let t = Tmux::start();
+    t.thread("alpha");
+    t.tell("mend the 100% fence");
+    t.agent_says("did mend the 100% fence");
+    t.sees("✓ alpha");
+    t.keys(&["s"]);
+    t.sees("1 settled");
+    t.thread("beta");
+
+    t.keys(&["/"]);
+    t.type_text("100% f");
+    t.wait("match", |left, _| {
+        left.contains("alpha") && !left.contains("beta")
+    });
+    // Not a wildcard.
+    t.type_text("%");
+    t.misses("alpha");
+    t.keys(&["Escape"]);
+    t.sees("✓ beta");
+}
+
+#[test]
+fn renaming_beats_the_prompt() {
+    let t = Tmux::start();
+    t.keys(&["n"]);
+    t.sees("New thread");
+    t.keys(&["Enter"]);
+    t.sees("● new thread");
+    t.tell("/compact");
+    t.agent_says("did /compact");
+    t.sees("✓ new thread");
+    t.keys(&["R"]);
+    t.sees("name: new thread");
+    t.type_text(" two");
+    t.keys(&["Enter"]);
+    t.tell("something else");
+    t.agent_says("did something else");
+    t.sees("✓ new thread two");
+}
+
+#[test]
+fn a_thread_can_start_in_another_mode() {
+    let t = Tmux::start();
+    t.thread("alpha");
+    t.agent_says("mode bypassPermissions");
+    t.keys(&["n"]);
+    t.sees("bypass: never asks");
+    t.type_text("beta");
+    t.keys(&["Tab", "Tab", "Right"]);
+    t.sees("auto: asks about risky actions");
+    t.keys(&["Enter"]);
+    t.agent_says("mode auto");
+}
+
+#[test]
+fn deleting_takes_a_yes_and_keeps_the_projects_files() {
+    let t = Tmux::start();
+    t.thread("write one");
+    t.keys(&["D"]);
+    t.sees("Delete \"write one\"?");
+    t.keys(&["n"]);
+    t.misses("Delete \"write one\"?");
+    t.sees("✓ write one");
+    t.keys(&["D"]);
+    t.sees("Delete \"write one\"?");
+    t.keys(&["y"]);
+    t.misses("write one");
+    // The project can go now that it has no threads.
+    t.keys(&["D"]);
+    t.sees("No projects yet");
+    assert!(Path::new(&t.path("repo/written.txt")).exists());
+}
+
+// Worktrees
+
+#[test]
+fn a_worktree_from_start_to_delete() {
+    let t = Tmux::start();
+    t.keys(&["n"]);
+    t.sees("New thread");
+    t.type_text("write one");
+    t.keys(&["Tab", "Tab", "Tab", "Right"]);
+    t.sees("a new worktree");
+    t.keys(&["Enter"]);
+    t.agent_says("did write one");
+    let worktree = t.path("repo__worktrees/write-one");
+    let worktree = Path::new(&worktree);
+    assert!(worktree.join("setup.txt").exists());
+    assert!(worktree.join("written.txt").exists());
+
+    t.sees("✓ write one");
+    t.keys(&["D"]);
+    t.sees("uncommitted: written.txt");
+    t.keys(&["y", "Enter"]);
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(worktree.exists());
+    t.keys(&["BSpace"]);
+    t.type_text("delete");
+    t.keys(&["Enter"]);
+    t.misses("write one");
+    assert!(!worktree.exists());
+    // Nothing is left behind, in branches or elsewhere.
+    let refs = t.git(&["for-each-ref", "--format=%(refname)"]);
+    assert_eq!(refs, "refs/heads/main\n");
+}
+
+#[test]
+fn a_taken_branch_name_is_refused() {
+    let t = Tmux::start();
+    t.git(&["branch", "taken"]);
+    t.keys(&["n"]);
+    t.sees("New thread");
+    t.keys(&["Tab", "Tab", "Tab", "Right", "Tab"]);
+    t.type_text("taken");
+    t.keys(&["Enter"]);
+    t.sees("branch taken already exists");
+}
+
+// Reviewing
+
+#[test]
+fn reviewing_a_turn_and_commenting_on_it() {
+    let t = Tmux::start();
+    t.thread("write one");
+    t.tell("write two");
+    t.agent_says("did write two");
+    t.sees("✓ write one");
+
+    t.keys(&["d"]);
+    t.wait("both lines", |left, _| {
+        left.contains("+ write one") && left.contains("+ write two")
+    });
+    // The last turn only added the second line.
+    t.keys(&["2"]);
+    t.wait("second turn", |left, _| {
+        left.contains("Turn 2/2") && left.contains("+ write two") && !left.contains("+ write one")
+    });
+    t.keys(&["["]);
+    t.sees("+ write one");
+
+    t.keys(&["G", "c"]);
+    t.sees("Comment");
+    t.type_text("Why this?");
+    t.keys(&["Enter"]);
+    t.sees("S send 1");
+    t.keys(&["S"]);
+    t.wait("comment", |_, right| {
+        in_order(right, &["written.txt:1", "+write one", "Why this?"])
+    });
+}
+
+#[test]
+fn diffs_show_renames_binaries_and_odd_lines() {
+    let t = Tmux::start();
+    t.write("old.txt", b"same\ntext\nhere\n");
+    t.write("odd.txt", b"keep\n-- looks like a header\n");
+    t.git(&["add", "."]);
+    t.git(&["commit", "-qm", "files"]);
+    t.thread("alpha");
+    t.git(&["mv", "old.txt", "new.txt"]);
+    t.write("odd.txt", b"keep\n++ so does this\n\ttabbed\n");
+    t.write("pic.bin", b"\0\x01\x02");
+
+    t.keys(&["d"]);
+    t.sees("rename from old.txt");
+    t.keys(&["J"]);
+    t.wait("odd lines", |left, _| {
+        in_order(
+            left,
+            &[
+                "- -- looks like a header",
+                "+ ++ so does this",
+                "+     tabbed",
+            ],
+        )
+    });
+    t.sees("+2 -1");
+    t.keys(&["J"]);
+    t.sees("Binary files");
+}
+
+#[test]
+fn the_branch_diff_includes_commits() {
+    let t = Tmux::start();
+    t.git(&["switch", "-qc", "feature"]);
+    t.write("feature.txt", b"committed work\n");
+    t.git(&["add", "."]);
+    t.git(&["commit", "-qm", "feature"]);
+    t.thread("alpha");
+    t.keys(&["d"]);
+    t.sees("No changes");
+    t.keys(&["3"]);
+    t.sees("+ committed work");
+}
+
+#[test]
+fn turns_leave_the_staging_area_and_history_alone() {
+    let t = Tmux::start();
+    t.write("a.txt", b"staged\n");
+    t.git(&["add", "a.txt"]);
+    t.write("a.txt", b"not staged\n");
+    let state = || {
+        (
+            t.git(&["status", "--porcelain"]),
+            t.git(&["diff", "--cached"]),
+        )
+    };
+    let before = state();
+    t.thread("alpha");
+    t.keys(&["d"]);
+    t.sees("+ not staged");
+    assert_eq!(state(), before);
+    assert_eq!(t.git(&["log", "--all", "--oneline"]).lines().count(), 1);
+}

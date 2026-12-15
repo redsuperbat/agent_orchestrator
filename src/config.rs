@@ -1,0 +1,101 @@
+//! Where files live, and the optional `config.toml`.
+
+use crate::db::Mode;
+use color_eyre::{Result, eyre::Context};
+use serde::Deserialize;
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+};
+
+const APP: &str = "agent_orchestrator";
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Config {
+    /// Program that starts Claude Code.
+    pub claude: String,
+    /// Permission mode for new threads.
+    pub mode: Mode,
+    pub sidebar_width: u16,
+    /// Shell commands run in every new worktree, before Claude starts.
+    pub post_create: Vec<String>,
+    /// Per-project settings, by the project's path.
+    pub project: HashMap<String, ProjectConfig>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ProjectConfig {
+    /// Replaces the global `post_create` for this project.
+    pub post_create: Option<Vec<String>>,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            claude: "claude".into(),
+            mode: Mode::Bypass,
+            sidebar_width: 34,
+            post_create: Vec::new(),
+            project: HashMap::new(),
+        }
+    }
+}
+
+impl Config {
+    pub fn load() -> Result<Self> {
+        let path = config_dir().join("config.toml");
+        match std::fs::read_to_string(&path) {
+            Ok(text) => {
+                toml::from_str(&text).wrap_err_with(|| format!("reading {}", path.display()))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(e) => Err(e).wrap_err_with(|| format!("reading {}", path.display())),
+        }
+    }
+
+    pub fn post_create(&self, project_path: &str) -> &[String] {
+        self.project
+            .iter()
+            .find(|(path, _)| expand_home(path) == Path::new(project_path))
+            .and_then(|(_, p)| p.post_create.as_deref())
+            .unwrap_or(&self.post_create)
+    }
+}
+
+/// `AO_HOME` puts config and data in one folder, which keeps tests away from real data.
+pub const HOME_VAR: &str = "AO_HOME";
+
+fn dir(xdg: &str, fallback: &str) -> PathBuf {
+    let absolute = |var: &str| {
+        std::env::var_os(var)
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+    };
+    absolute(HOME_VAR).unwrap_or_else(|| {
+        absolute(xdg)
+            .unwrap_or_else(|| home().join(fallback))
+            .join(APP)
+    })
+}
+
+pub fn config_dir() -> PathBuf {
+    dir("XDG_CONFIG_HOME", ".config")
+}
+
+pub fn data_dir() -> PathBuf {
+    dir("XDG_DATA_HOME", ".local/share")
+}
+
+fn home() -> PathBuf {
+    std::env::home_dir().unwrap_or_else(|| PathBuf::from("/"))
+}
+
+pub fn expand_home(path: &str) -> PathBuf {
+    match path.strip_prefix('~') {
+        Some("") => home(),
+        Some(rest) if rest.starts_with('/') => home().join(&rest[1..]),
+        _ => PathBuf::from(path),
+    }
+}

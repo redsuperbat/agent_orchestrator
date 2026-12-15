@@ -1,0 +1,620 @@
+//! Projects, threads and turns in SQLite. The UI and every hook process open it separately.
+
+use color_eyre::{Result, eyre::bail};
+use rusqlite::{
+    Connection, OptionalExtension, Row, params,
+    types::{Assign, FromSql, FromSqlError, FromSqlResult, ToSql, ValueRef},
+};
+use std::{collections::HashSet, path::Path, time::Duration};
+
+/// An enum stored as text.
+macro_rules! text_enum {
+    ($(#[$meta:meta])* $name:ident { $($variant:ident => $text:literal),+ $(,)? }) => {
+        $(#[$meta])*
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+        pub enum $name { $(#[serde(rename = $text)] $variant),+ }
+
+        impl $name {
+            pub fn as_str(self) -> &'static str {
+                match self { $(Self::$variant => $text),+ }
+            }
+        }
+
+        impl ToSql for $name {
+            fn to_sql(&self, to: Assign) -> rusqlite::Result<()> {
+                self.as_str().to_sql(to)
+            }
+        }
+
+        impl FromSql for $name {
+            fn column_result(value: ValueRef<'_>) -> FromSqlResult<Self> {
+                match value.as_str()? {
+                    $($text => Ok(Self::$variant),)+
+                    _ => Err(FromSqlError::InvalidType),
+                }
+            }
+        }
+    };
+}
+
+text_enum!(
+    /// Claude Code's permission modes, by the name `--permission-mode` takes.
+    Mode {
+        Bypass => "bypassPermissions",
+        Auto => "auto",
+        AcceptEdits => "acceptEdits",
+        Manual => "manual",
+        Plan => "plan",
+    }
+);
+
+impl Mode {
+    pub const ALL: [Self; 5] = [
+        Self::Bypass,
+        Self::Auto,
+        Self::AcceptEdits,
+        Self::Manual,
+        Self::Plan,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Bypass => "bypass: never asks",
+            Self::Auto => "auto: asks about risky actions",
+            Self::AcceptEdits => "accept edits: asks before commands",
+            Self::Manual => "manual: asks before edits and commands",
+            Self::Plan => "plan: plans before changing anything",
+        }
+    }
+}
+
+text_enum!(
+    /// What the thread's agent is doing.
+    Status {
+        Starting => "starting",
+        Ready => "ready",
+        Working => "working",
+        Waiting => "waiting",
+        Done => "done",
+        Interrupted => "interrupted",
+        Failed => "failed",
+        Stopped => "stopped",
+    }
+);
+
+text_enum!(
+    /// Where the user has put the thread, whatever its agent is doing.
+    Lifecycle {
+        Active => "active",
+        Snoozed => "snoozed",
+        Settled => "settled",
+    }
+);
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Project {
+    pub id: i64,
+    pub name: String,
+    pub path: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Thread {
+    pub id: String,
+    pub project_id: i64,
+    pub title: String,
+    /// The user named it, so prompts no longer do.
+    pub title_custom: bool,
+    pub mode: Mode,
+    /// The last Claude session that got a prompt; only those can be resumed.
+    pub session_id: Option<String>,
+    pub pane_id: Option<String>,
+    pub cwd: String,
+    /// The branch created for this thread's worktree.
+    pub branch: Option<String>,
+    pub base_ref: Option<String>,
+    pub owns_worktree: bool,
+    /// The worktree still has to be created and set up.
+    pub needs_setup: bool,
+    pub initial_prompt: Option<String>,
+    pub status: Status,
+    pub status_at: i64,
+    pub unread: bool,
+    pub lifecycle: Lifecycle,
+    pub snooze_until: Option<i64>,
+    pub updated_at: i64,
+}
+
+/// Claude's trust dialog runs no hook, so a thread starting for this long probably shows it.
+const STARTING_SECS: i64 = 10;
+
+impl Thread {
+    pub fn needs_you(&self, now: i64) -> bool {
+        match self.status {
+            Status::Waiting => true,
+            Status::Starting => now - self.status_at >= STARTING_SECS && !self.needs_setup,
+            Status::Done | Status::Failed => self.unread,
+            _ => false,
+        }
+    }
+
+    /// Order in the list: what needs the user first.
+    pub fn rank(&self, now: i64) -> u8 {
+        match self.status {
+            _ if self.lifecycle == Lifecycle::Settled => 8,
+            _ if self.lifecycle == Lifecycle::Snoozed => 7,
+            Status::Waiting => 0,
+            Status::Starting if self.needs_you(now) => 0,
+            Status::Failed | Status::Interrupted => 1,
+            _ if self.unread => 2,
+            Status::Working | Status::Starting => 3,
+            Status::Ready | Status::Done => 4,
+            Status::Stopped => 5,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Turn {
+    pub id: i64,
+    pub prompt: String,
+    pub last_message: Option<String>,
+    pub start_tree: Option<String>,
+    pub end_tree: Option<String>,
+}
+
+pub struct NewThread<'a> {
+    pub project_id: i64,
+    pub title: &'a str,
+    pub mode: Mode,
+    pub cwd: &'a str,
+    pub branch: Option<&'a str>,
+    pub base_ref: Option<&'a str>,
+    pub owns_worktree: bool,
+    pub prompt: Option<&'a str>,
+}
+
+const SCHEMA: &str = "
+CREATE TABLE projects (
+    id INTEGER PRIMARY KEY,
+    name TEXT NOT NULL,
+    path TEXT NOT NULL UNIQUE,
+    created_at INTEGER NOT NULL
+);
+CREATE TABLE threads (
+    id TEXT PRIMARY KEY,
+    project_id INTEGER NOT NULL REFERENCES projects(id),
+    title TEXT NOT NULL,
+    title_custom INTEGER NOT NULL DEFAULT 0,
+    mode TEXT NOT NULL,
+    session_id TEXT,
+    pane_id TEXT,
+    cwd TEXT NOT NULL,
+    branch TEXT,
+    base_ref TEXT,
+    owns_worktree INTEGER NOT NULL DEFAULT 0,
+    needs_setup INTEGER NOT NULL DEFAULT 0,
+    initial_prompt TEXT,
+    status TEXT NOT NULL,
+    status_at INTEGER NOT NULL,
+    unread INTEGER NOT NULL DEFAULT 0,
+    lifecycle TEXT NOT NULL DEFAULT 'active',
+    snooze_until INTEGER,
+    snoozed_at INTEGER,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+CREATE TABLE turns (
+    id INTEGER PRIMARY KEY,
+    thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+    prompt TEXT NOT NULL,
+    last_message TEXT,
+    start_tree TEXT,
+    end_tree TEXT,
+    outcome TEXT,
+    started_at INTEGER NOT NULL,
+    ended_at INTEGER
+);
+CREATE INDEX turns_by_thread ON turns(thread_id, id);
+CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+";
+
+/// One entry per schema version; append, never edit.
+const MIGRATIONS: &[&str] = &[SCHEMA];
+
+const THREAD_COLUMNS: &str = "id, project_id, title, title_custom, mode, session_id, pane_id, cwd, \
+    branch, base_ref, owns_worktree, needs_setup, initial_prompt, status, status_at, unread, \
+    lifecycle, snooze_until, updated_at";
+
+fn thread(row: &Row) -> rusqlite::Result<Thread> {
+    Ok(Thread {
+        id: row.get("id")?,
+        project_id: row.get("project_id")?,
+        title: row.get("title")?,
+        title_custom: row.get("title_custom")?,
+        mode: row.get("mode")?,
+        session_id: row.get("session_id")?,
+        pane_id: row.get("pane_id")?,
+        cwd: row.get("cwd")?,
+        branch: row.get("branch")?,
+        base_ref: row.get("base_ref")?,
+        owns_worktree: row.get("owns_worktree")?,
+        needs_setup: row.get("needs_setup")?,
+        initial_prompt: row.get("initial_prompt")?,
+        status: row.get("status")?,
+        status_at: row.get("status_at")?,
+        unread: row.get("unread")?,
+        lifecycle: row.get("lifecycle")?,
+        snooze_until: row.get("snooze_until")?,
+        updated_at: row.get("updated_at")?,
+    })
+}
+
+pub fn now() -> i64 {
+    jiff::Timestamp::now().as_second()
+}
+
+pub struct Db(Connection);
+
+impl Db {
+    /// Open the database, creating it readable by the user only: it holds prompts.
+    pub fn open(dir: &Path) -> Result<Self> {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        std::fs::create_dir_all(dir)?;
+        let path = dir.join("state.db");
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .mode(0o600)
+            .open(&path)?;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+        let db = Connection::open(path)?;
+        db.busy_timeout(Duration::from_secs(5))?;
+        db.pragma_update(None, "journal_mode", "wal")?;
+        Self::init(db)
+    }
+
+    fn init(mut db: Connection) -> Result<Self> {
+        db.pragma_update(None, "foreign_keys", true)?;
+        let version =
+            |db: &Connection| db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0));
+        if version(&db)? != MIGRATIONS.len() as i64 {
+            // Check again inside the transaction: another process may be migrating too.
+            let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let done = version(&tx)? as usize;
+            if done > MIGRATIONS.len() {
+                bail!("the database was made by a newer version of ao");
+            }
+            for sql in &MIGRATIONS[done..] {
+                tx.execute_batch(sql)?;
+            }
+            tx.pragma_update(None, "user_version", MIGRATIONS.len() as i64)?;
+            tx.commit()?;
+        }
+        Ok(Self(db))
+    }
+
+    /// Changes whenever another process writes to the database.
+    pub fn version(&self) -> Result<i64> {
+        Ok(self
+            .0
+            .pragma_query_value(None, "data_version", |r| r.get(0))?)
+    }
+
+    // Projects
+
+    pub fn projects(&self) -> Result<Vec<Project>> {
+        let mut q = self.0.prepare_cached(
+            "SELECT id, name, path FROM projects ORDER BY name COLLATE NOCASE, id",
+        )?;
+        let rows = q.query_map([], |r| {
+            Ok(Project {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                path: r.get(2)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Add a project, or return the one already at this path.
+    pub fn add_project(&self, name: &str, path: &str) -> Result<i64> {
+        self.0.execute(
+            "INSERT INTO projects (name, path, created_at) VALUES (?, ?, ?) ON CONFLICT DO NOTHING",
+            params![name, path, now()],
+        )?;
+        Ok(self
+            .0
+            .query_row("SELECT id FROM projects WHERE path = ?", [path], |r| {
+                r.get(0)
+            })?)
+    }
+
+    /// Fails while the project still has threads.
+    pub fn delete_project(&self, id: i64) -> Result<()> {
+        self.0.execute("DELETE FROM projects WHERE id = ?", [id])?;
+        Ok(())
+    }
+
+    // Threads
+
+    /// Newest first.
+    pub fn threads(&self) -> Result<Vec<Thread>> {
+        let mut q = self.0.prepare_cached(&format!(
+            "SELECT {THREAD_COLUMNS} FROM threads ORDER BY rowid DESC"
+        ))?;
+        let rows = q.query_map([], thread)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn thread(&self, id: &str) -> Result<Option<Thread>> {
+        Ok(self
+            .0
+            .prepare_cached(&format!(
+                "SELECT {THREAD_COLUMNS} FROM threads WHERE id = ?"
+            ))?
+            .query_row([id], thread)
+            .optional()?)
+    }
+
+    pub fn project_of(&self, thread_id: &str) -> Result<Project> {
+        Ok(self.0.query_row(
+            "SELECT p.id, p.name, p.path FROM projects p JOIN threads t ON t.project_id = p.id \
+             WHERE t.id = ?",
+            [thread_id],
+            |r| {
+                Ok(Project {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                    path: r.get(2)?,
+                })
+            },
+        )?)
+    }
+
+    pub fn add_thread(&self, t: &NewThread) -> Result<String> {
+        let id = uuid::Uuid::new_v4().to_string();
+        let now = now();
+        self.0.execute(
+            "INSERT INTO threads (id, project_id, title, mode, cwd, branch, base_ref, owns_worktree, \
+             needs_setup, initial_prompt, status, status_at, created_at, updated_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8, ?9, 'stopped', ?10, ?10, ?10)",
+            params![
+                id,
+                t.project_id,
+                t.title,
+                t.mode,
+                t.cwd,
+                t.branch,
+                t.base_ref,
+                t.owns_worktree,
+                t.prompt,
+                now
+            ],
+        )?;
+        Ok(id)
+    }
+
+    pub fn delete_thread(&self, id: &str) -> Result<()> {
+        self.0.execute("DELETE FROM threads WHERE id = ?", [id])?;
+        Ok(())
+    }
+
+    pub fn rename(&self, id: &str, title: &str) -> Result<()> {
+        self.0.execute(
+            "UPDATE threads SET title = ?, title_custom = 1 WHERE id = ?",
+            [title, id],
+        )?;
+        Ok(())
+    }
+
+    /// The agent is about to start; its pane isn't known yet.
+    pub fn launching(&self, id: &str) -> Result<()> {
+        self.0.execute(
+            "UPDATE threads SET pane_id = NULL, status = 'starting', status_at = ?1, unread = 0, \
+             lifecycle = 'active', snooze_until = NULL, updated_at = ?1 WHERE id = ?2",
+            params![now(), id],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_pane(&self, id: &str, pane: &str) -> Result<()> {
+        self.0
+            .execute("UPDATE threads SET pane_id = ? WHERE id = ?", [pane, id])?;
+        Ok(())
+    }
+
+    pub fn stopped(&self, id: &str) -> Result<()> {
+        self.0.execute(
+            "UPDATE threads SET pane_id = NULL, status = 'stopped', status_at = ? WHERE id = ?",
+            params![now(), id],
+        )?;
+        Ok(())
+    }
+
+    pub fn setup_done(&self, id: &str) -> Result<()> {
+        self.0.execute(
+            "UPDATE threads SET needs_setup = 0, status_at = ? WHERE id = ?",
+            params![now(), id],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_status(&self, id: &str, status: Status, unread: bool) -> Result<()> {
+        self.0.execute(
+            "UPDATE threads SET status = ?1, status_at = ?2, updated_at = ?2, unread = ?3 WHERE id = ?4",
+            params![status, now(), unread, id],
+        )?;
+        Ok(())
+    }
+
+    pub fn mark_read(&self, id: &str) -> Result<()> {
+        self.0.execute(
+            "UPDATE threads SET unread = 0 WHERE id = ? AND unread",
+            [id],
+        )?;
+        Ok(())
+    }
+
+    pub fn settle(&self, id: &str) -> Result<()> {
+        self.0.execute(
+            "UPDATE threads SET lifecycle = 'settled', snooze_until = NULL, unread = 0 WHERE id = ?",
+            [id],
+        )?;
+        Ok(())
+    }
+
+    pub fn snooze(&self, id: &str, until: i64) -> Result<()> {
+        self.0.execute(
+            "UPDATE threads SET lifecycle = 'snoozed', snooze_until = ?, snoozed_at = ?, unread = 0 \
+             WHERE id = ?",
+            params![until, now(), id],
+        )?;
+        Ok(())
+    }
+
+    pub fn activate(&self, id: &str) -> Result<()> {
+        self.0.execute(
+            "UPDATE threads SET lifecycle = 'active', snooze_until = NULL WHERE id = ?",
+            [id],
+        )?;
+        Ok(())
+    }
+
+    /// Wake snoozed threads whose time is up, or that came to need the user since.
+    pub fn wake(&self, now: i64) -> Result<usize> {
+        Ok(self.0.execute(
+            "UPDATE threads SET lifecycle = 'active', snooze_until = NULL WHERE lifecycle = 'snoozed' \
+             AND (snooze_until <= ? OR unread OR (status = 'waiting' AND status_at > snoozed_at))",
+            [now],
+        )?)
+    }
+
+    /// Threads with a prompt containing `text`.
+    pub fn search_prompts(&self, text: &str) -> Result<HashSet<String>> {
+        let escaped = text
+            .replace('\\', "\\\\")
+            .replace('%', "\\%")
+            .replace('_', "\\_");
+        let mut q = self.0.prepare_cached(
+            "SELECT DISTINCT thread_id FROM turns WHERE prompt LIKE ? ESCAPE '\\'",
+        )?;
+        let rows = q.query_map([format!("%{escaped}%")], |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    // Turns
+
+    /// A prompt was sent: the session can be resumed from now on.
+    pub fn start_turn(&self, t: &Thread, session_id: &str, prompt: &str) -> Result<i64> {
+        let now = now();
+        let title = (!t.title_custom)
+            .then(|| title_from(prompt))
+            .flatten()
+            .filter(|_| self.turn_count(&t.id).is_ok_and(|n| n == 0));
+        self.0.execute(
+            "UPDATE threads SET session_id = ?1, initial_prompt = NULL, status = 'working', \
+             status_at = ?2, updated_at = ?2, unread = 0, title = coalesce(?3, title) WHERE id = ?4",
+            params![session_id, now, title, t.id],
+        )?;
+        self.0.execute(
+            "INSERT INTO turns (thread_id, prompt, started_at) VALUES (?, ?, ?)",
+            params![t.id, prompt, now],
+        )?;
+        Ok(self.0.last_insert_rowid())
+    }
+
+    fn turn_count(&self, thread_id: &str) -> Result<i64> {
+        Ok(self.0.query_row(
+            "SELECT count(*) FROM turns WHERE thread_id = ?",
+            [thread_id],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// Close the running turn and return its ID, or None when there is none.
+    pub fn end_turn(
+        &self,
+        thread_id: &str,
+        outcome: Status,
+        message: Option<&str>,
+    ) -> Result<Option<i64>> {
+        Ok(self
+            .0
+            .query_row(
+                "UPDATE turns SET outcome = ?, last_message = ?, ended_at = ? WHERE ended_at IS NULL \
+                 AND id = (SELECT max(id) FROM turns WHERE thread_id = ?) RETURNING id",
+                params![outcome, message, now(), thread_id],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    pub fn set_start_tree(&self, turn: i64, tree: &str) -> Result<()> {
+        self.0.execute(
+            "UPDATE turns SET start_tree = ? WHERE id = ?",
+            params![tree, turn],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_end_tree(&self, turn: i64, tree: &str) -> Result<()> {
+        self.0.execute(
+            "UPDATE turns SET end_tree = ? WHERE id = ?",
+            params![tree, turn],
+        )?;
+        Ok(())
+    }
+
+    /// Oldest first.
+    pub fn turns(&self, thread_id: &str) -> Result<Vec<Turn>> {
+        let mut q = self.0.prepare_cached(
+            "SELECT id, prompt, last_message, start_tree, end_tree FROM turns WHERE thread_id = ? \
+             ORDER BY id",
+        )?;
+        let rows = q.query_map([thread_id], |r| {
+            Ok(Turn {
+                id: r.get(0)?,
+                prompt: r.get(1)?,
+                last_message: r.get(2)?,
+                start_tree: r.get(3)?,
+                end_tree: r.get(4)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    // What the sidebar has selected, for the card beside it
+
+    pub fn set_selected(&self, thread_id: Option<&str>) -> Result<()> {
+        self.0.execute(
+            "INSERT INTO meta (key, value) VALUES ('selected', ?) \
+             ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+            [thread_id.unwrap_or_default()],
+        )?;
+        Ok(())
+    }
+
+    pub fn selected(&self) -> Result<Option<String>> {
+        Ok(self
+            .0
+            .query_row("SELECT value FROM meta WHERE key = 'selected'", [], |r| {
+                r.get(0)
+            })
+            .optional()?
+            .filter(|id: &String| !id.is_empty()))
+    }
+}
+
+/// A thread title from its first prompt, or None for commands and generated prompts.
+pub fn title_from(prompt: &str) -> Option<String> {
+    let line = prompt.lines().map(str::trim).find(|l| !l.is_empty())?;
+    if line.starts_with(['/', '<', '!']) {
+        return None;
+    }
+    let mut title: String = line.chars().take(60).collect();
+    if line.chars().count() > 60 {
+        title.push('…');
+    }
+    Some(title)
+}

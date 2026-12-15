@@ -1,0 +1,405 @@
+//! Drawing the sidebar and its dialogs.
+
+mod diff;
+
+use crate::{
+    app::{App, Delete, Field, Form, Modal, Row, snooze_options},
+    db::{self, Lifecycle, Status, Thread},
+};
+use ratatui::{
+    Frame,
+    layout::{Constraint, Layout, Margin, Rect},
+    style::{Color, Modifier, Style, Stylize},
+    text::{Line, Span},
+    widgets::{Block, Clear, Paragraph, Wrap},
+};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+const SELECTED: Color = Color::Indexed(237);
+const DIM: Color = Color::DarkGray;
+const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+
+const KEYS: &[(&str, &str)] = &[
+    ("j k", "select a thread and show it"),
+    ("enter", "go to the agent; resumes it when stopped"),
+    ("tab", "next thread that needs you"),
+    ("n", "new thread"),
+    ("a", "add a project"),
+    ("d", "review changes"),
+    ("l", "lazygit"),
+    ("r", "resume"),
+    ("x", "stop the agent"),
+    ("R", "rename"),
+    ("s", "settle: done with it; again to undo"),
+    ("z", "snooze; again to wake"),
+    ("v", "list snoozed and settled threads too"),
+    ("/", "search titles, branches, projects and prompts"),
+    ("D", "delete the thread, or an empty project"),
+    ("q", "quit; agents keep running"),
+];
+
+pub fn draw(f: &mut Frame, app: &mut App) {
+    let area = f.area();
+    // The diff remembers how many rows fit, for paging.
+    if let Some(Modal::Diff(view)) = &mut app.modal {
+        let comments = app.comments.get(&view.thread.id).map_or(&[][..], |c| c);
+        diff::draw(f, area, view, comments, app.notice.as_ref());
+        return;
+    }
+    let [list, footer] = Layout::vertical([Constraint::Min(0), Constraint::Length(2)]).areas(area);
+    draw_list(f, app, list);
+    draw_footer(f, app, footer);
+    match &app.modal {
+        Some(Modal::Help) => draw_help(f, area),
+        Some(Modal::AddProject(input)) => {
+            let inner = popup(f, area, " Add a project ", 70, 3);
+            f.render_widget(Line::from("Folder").fg(DIM), row(inner, 0));
+            f.render_widget(input, row(inner, 1));
+            f.render_widget(hint(app, "enter add · esc cancel"), row(inner, 2));
+        }
+        Some(Modal::NewThread(form)) => draw_form(f, area, app, form),
+        Some(Modal::Delete(d)) => draw_delete(f, area, d),
+        _ => {}
+    }
+}
+
+/// The last error, or else which keys work here.
+fn hint<'a>(app: &'a App, keys: &'a str) -> Line<'a> {
+    match &app.notice {
+        Some(n) if n.error => n.text.as_str().red().into(),
+        _ => keys.fg(DIM).into(),
+    }
+}
+
+fn draw_list(f: &mut Frame, app: &App, area: Rect) {
+    let rows = app.rows();
+    if app.projects.is_empty() {
+        let text = vec![
+            "No projects yet".bold().into(),
+            Line::from("Press a to add one.").fg(DIM),
+        ];
+        f.render_widget(Paragraph::new(text), area.inner(Margin::new(1, 0)));
+        return;
+    }
+    let now = db::now();
+    let mut lines: Vec<Line> = Vec::new();
+    let mut selected = 0;
+    for r in &rows {
+        if app.is_selected(*r) {
+            selected = lines.len();
+        }
+        let width = area.width as usize;
+        let line = match *r {
+            Row::Project(i) => {
+                if !lines.is_empty() {
+                    lines.push(Line::default());
+                    selected += usize::from(app.is_selected(*r));
+                }
+                Line::from(format!(" {}", shorten(&app.projects[i].name, width - 1)).bold())
+            }
+            Row::Thread(i) => {
+                let t = &app.threads[i];
+                thread_line(t, app.deleting.contains(&t.id), now, width)
+            }
+        };
+        let style = if app.is_selected(*r) {
+            Style::new().bg(SELECTED)
+        } else {
+            Style::new()
+        };
+        lines.push(line.style(style));
+    }
+    let hidden = |l| app.threads.iter().filter(|t| t.lifecycle == l).count();
+    let (snoozed, settled) = (hidden(Lifecycle::Snoozed), hidden(Lifecycle::Settled));
+    if !app.show_all && app.filter.is_none() && snoozed + settled > 0 {
+        let text = format!(" {snoozed} snoozed · {settled} settled · v");
+        lines.extend([Line::default(), Line::from(text).fg(DIM)]);
+    }
+    // Keep the selected line on screen, with a little below it.
+    let height = area.height as usize;
+    let top = (selected + 3)
+        .min(lines.len())
+        .saturating_sub(height)
+        .min(selected);
+    let visible: Vec<Line> = lines.into_iter().skip(top).take(height).collect();
+    for (i, line) in visible.into_iter().enumerate() {
+        // Rendering line by line paints the selection across the full width.
+        let row = row(area, i as u16);
+        f.buffer_mut().set_style(row, line.style);
+        f.render_widget(line, row);
+    }
+}
+
+fn thread_line(t: &Thread, deleting: bool, now: i64, width: usize) -> Line<'static> {
+    let (icon, color) = match t.lifecycle {
+        _ if deleting => ("✕", Color::Red),
+        Lifecycle::Settled => ("·", DIM),
+        Lifecycle::Snoozed => ("z", Color::Magenta),
+        Lifecycle::Active => icon(t, now),
+    };
+    let age = ago(now - t.status_at);
+    let room = width.saturating_sub(age.len() + 6);
+    let title = shorten(&t.title, room);
+    let pad = room.saturating_sub(title_width(&title));
+    let mut style = Style::new();
+    if t.needs_you(now) {
+        style = style.add_modifier(Modifier::BOLD);
+    } else if t.status == Status::Stopped || t.lifecycle != Lifecycle::Active {
+        style = style.fg(DIM);
+    }
+    vec![
+        Span::raw("  "),
+        icon.fg(color),
+        " ".into(),
+        Span::styled(title, style),
+        " ".repeat(pad + 1).into(),
+        age.fg(DIM),
+    ]
+    .into()
+}
+
+fn icon(t: &Thread, now: i64) -> (&'static str, Color) {
+    match t.status {
+        Status::Waiting => ("!", Color::Yellow),
+        Status::Starting if t.needs_you(now) => ("!", Color::Yellow),
+        Status::Working | Status::Starting => (spinner(), Color::Blue),
+        Status::Done if t.unread => ("✓", Color::Green),
+        Status::Done => ("✓", DIM),
+        Status::Failed => ("✕", Color::Red),
+        Status::Interrupted => ("⊘", Color::Red),
+        Status::Ready => ("●", DIM),
+        Status::Stopped => ("○", DIM),
+    }
+}
+
+fn spinner() -> &'static str {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH);
+    SPINNER[(now.unwrap_or_default().as_millis() / 100) as usize % SPINNER.len()]
+}
+
+fn ago(secs: i64) -> String {
+    match secs.max(0) {
+        s @ 0..60 => format!("{s}s"),
+        s @ 60..3600 => format!("{}m", s / 60),
+        s @ 3600..86400 => format!("{}h", s / 3600),
+        s => format!("{}d", s / 86400),
+    }
+}
+
+fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
+    match &app.modal {
+        Some(Modal::Search(input)) => return draw_input(f, area, "/", input),
+        Some(Modal::Rename(input)) => return draw_input(f, area, "name: ", input),
+        Some(Modal::Snooze) => {
+            let options = snooze_options().unwrap_or_default();
+            let height = options.len() as u16 + 1;
+            let area = Rect {
+                y: area.bottom().saturating_sub(height),
+                height: height.min(area.bottom()),
+                ..area
+            };
+            f.render_widget(Clear, area);
+            f.render_widget(Line::from(" Snooze for").bold(), row(area, 0));
+            for (i, (key, label, _)) in options.iter().enumerate() {
+                let line = Line::from(vec![format!(" {key} ").blue(), (*label).into()]);
+                f.render_widget(line, row(area, i as u16 + 1));
+            }
+            return;
+        }
+        _ => {}
+    }
+    let (text, color) = match (&app.notice, &app.filter) {
+        (Some(n), _) if n.error => (n.text.clone(), Color::Red),
+        (Some(n), _) => (n.text.clone(), Color::Green),
+        (None, Some((text, _))) => (format!("/{text} · esc clears"), Color::Blue),
+        (None, None) => ("n new · d diff · ? keys".into(), DIM),
+    };
+    let text = Paragraph::new(text).fg(color).wrap(Wrap { trim: true });
+    f.render_widget(text, area.inner(Margin::new(1, 0)));
+}
+
+fn draw_input(
+    f: &mut Frame,
+    area: Rect,
+    label: &'static str,
+    input: &ratatui_textarea::TextArea<'static>,
+) {
+    let width = Constraint::Length(label.len() as u16 + 1);
+    let [left, right] = Layout::horizontal([width, Constraint::Min(0)]).areas(row(area, 0));
+    f.render_widget(format!(" {label}").blue(), left);
+    f.render_widget(input, right);
+}
+
+fn draw_help(f: &mut Frame, area: Rect) {
+    let inner = popup(f, area, " Keys ", 64, KEYS.len() as u16);
+    for (i, (key, what)) in KEYS.iter().enumerate() {
+        let line = Line::from(vec![format!("{key:>6}  ").blue(), (*what).into()]);
+        f.render_widget(line, row(inner, i as u16));
+    }
+}
+
+fn draw_form(f: &mut Frame, area: Rect, app: &App, form: &Form) {
+    let fields = form.fields();
+    let prompt_height = 6;
+    let height = prompt_height + fields.len() as u16 + 3;
+    let inner = popup(f, area, " New thread ", 84, height);
+    let mut y = 0;
+    for field in fields {
+        let active = form.field == field;
+        let label = match field {
+            Field::Prompt => "Prompt",
+            Field::Project => "Project",
+            Field::Mode => "Mode",
+            Field::Place => "Work in",
+            Field::Branch => "Branch",
+            Field::Base => "From",
+        };
+        let height = if field == Field::Prompt {
+            prompt_height
+        } else {
+            1
+        };
+        let area = Rect {
+            y: inner.y + y,
+            height: height.min(inner.height.saturating_sub(y)),
+            ..inner
+        };
+        let [left, right] =
+            Layout::horizontal([Constraint::Length(10), Constraint::Min(0)]).areas(area);
+        let label = if active {
+            label.blue().bold()
+        } else {
+            label.fg(DIM)
+        };
+        f.render_widget(label, left);
+        let choice = |text: String| {
+            if active {
+                Line::from(vec!["‹ ".blue(), text.into(), " ›".blue()])
+            } else {
+                text.into()
+            }
+        };
+        let mut text = |input: &ratatui_textarea::TextArea<'static>, empty: &'static str| {
+            if active {
+                f.render_widget(input, right);
+            } else if input.is_empty() {
+                f.render_widget(empty.fg(DIM), right);
+            } else {
+                f.render_widget(Paragraph::new(input.lines().join("\n")), right);
+            }
+        };
+        match field {
+            Field::Prompt => text(&form.prompt, "optional"),
+            Field::Branch => text(&form.branch, "named after the prompt"),
+            Field::Base => text(&form.base, ""),
+            Field::Project => {
+                f.render_widget(choice(app.projects[form.project].name.clone()), right);
+            }
+            Field::Mode => f.render_widget(choice(form.mode.label().into()), right),
+            Field::Place => {
+                let place = if form.worktree == Some(true) {
+                    "a new worktree"
+                } else {
+                    "the project's folder"
+                };
+                f.render_widget(choice(place.into()), right);
+            }
+        }
+        y += height + u16::from(field == Field::Prompt);
+    }
+    let bottom = row(inner, inner.height.saturating_sub(1));
+    let keys = "enter start · alt+enter new line · tab next field · ←→ change · esc cancel";
+    let line: Line = match &form.error {
+        Some(e) => e.as_str().red().into(),
+        None => keys.fg(DIM).into(),
+    };
+    f.render_widget(line, bottom);
+}
+
+fn draw_delete(f: &mut Frame, area: Rect, d: &Delete) {
+    let mut lines: Vec<Line> = vec![format!("Delete \"{}\"?", d.thread.title).bold().into()];
+    if d.thread.owns_worktree {
+        let branch = d.thread.branch.as_deref().unwrap_or_default();
+        lines.push(format!("Also deletes its worktree and branch {branch}:").into());
+        lines.push(d.thread.cwd.clone().fg(DIM).into());
+    }
+    let shown = 12;
+    if !d.losses.is_empty() {
+        lines.push(Line::default());
+        lines.push(
+            "This work exists nowhere else and would be lost:"
+                .red()
+                .into(),
+        );
+        lines.extend(d.losses.iter().take(shown).map(|l| format!("  {l}").into()));
+        if d.losses.len() > shown {
+            lines.push(format!("  and {} more", d.losses.len() - shown).into());
+        }
+    }
+    lines.push(Line::default());
+    let typed = !d.losses.is_empty();
+    lines.push(if typed {
+        "Type delete and press enter · esc cancel".fg(DIM).into()
+    } else {
+        "y delete · any other key cancels".fg(DIM).into()
+    });
+    let height = lines.len() as u16 + u16::from(typed);
+    let inner = popup(f, area, " Delete ", 84, height);
+    f.render_widget(Paragraph::new(lines), inner);
+    if typed {
+        f.render_widget(&d.input, row(inner, height - 1));
+    }
+}
+
+/// Draw an empty box in the middle, and return the space inside it.
+fn popup(f: &mut Frame, area: Rect, title: &str, width: u16, height: u16) -> Rect {
+    let area = area.centered(
+        Constraint::Length((width + 4).min(area.width)),
+        Constraint::Length((height + 2).min(area.height)),
+    );
+    f.render_widget(Clear, area);
+    f.render_widget(
+        Block::bordered().title(title.bold()).border_style(DIM),
+        area,
+    );
+    area.inner(Margin::new(2, 1))
+}
+
+/// One line of an area; empty when it is too short.
+fn row(area: Rect, y: u16) -> Rect {
+    Rect {
+        y: area.y.saturating_add(y),
+        height: u16::from(y < area.height),
+        ..area
+    }
+}
+
+fn title_width(s: &str) -> usize {
+    Span::raw(s).width()
+}
+
+/// Cut to `width` columns, ending in "…" when something is cut.
+fn shorten(s: &str, width: usize) -> String {
+    if title_width(s) <= width {
+        return s.into();
+    }
+    let mut out = String::new();
+    for c in s.chars() {
+        out.push(c);
+        if title_width(&out) >= width {
+            out.pop();
+            break;
+        }
+    }
+    out + "…"
+}
+
+/// Text as lines, at most `max`, without control characters.
+pub fn plain_lines(text: &str, max: usize) -> Vec<Line<'static>> {
+    let clean = |l: &str| l.replace('\t', "    ").replace(char::is_control, "");
+    let mut lines: Vec<Line> = text.lines().take(max).map(|l| clean(l).into()).collect();
+    if text.lines().count() > max {
+        lines.push("…".into());
+    }
+    lines
+}

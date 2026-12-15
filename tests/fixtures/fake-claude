@@ -1,0 +1,60 @@
+#!/bin/sh
+# Stands in for Claude Code. Replays events recorded from the real one to the hook command it is
+# given, the way Claude would.
+here=$(dirname "$0")
+for arg in "$@"; do
+    case $last in
+    --session-id) session=$arg source=startup ;;
+    --resume) session=$arg source=resume ;;
+    --permission-mode) mode=$arg ;;
+    --settings) hook=$(printf '%s' "$arg" | sed 's/.*"command":"\([^"]*\)".*/\1/') ;;
+    --) first=$arg ;;
+    esac
+    last=$arg
+done
+
+# event NAME [PROMPT] [MESSAGE] [EXTRA FIELDS]
+event() {
+    grep "\"hook_event_name\":\"$1\"" "$here/hooks.jsonl" | head -n 1 | sed \
+        -e "s|\"session_id\":\"[^\"]*\"|\"session_id\":\"$session\"|" \
+        -e "s|\"source\":\"startup\"|\"source\":\"$source\"|" \
+        -e "s|\"prompt\":\"[^\"]*\"|\"prompt\":\"$2\"|" \
+        -e "s|\"last_assistant_message\":\"[^\"]*\"|\"last_assistant_message\":\"$3\"|" \
+        -e "s|^{|{$4|" | sh -c "$hook"
+}
+
+turn() {
+    event UserPromptSubmit "$1"
+    case $1 in
+    ask*)
+        event PermissionRequest
+        printf 'allow? '
+        read -r _
+        event PostToolUse
+        ;;
+    wait*) until [ -e go ]; do sleep 0.1; done ;;
+    stop*)
+        event Interrupt
+        echo "interrupted"
+        return
+        ;;
+    write*) echo "$1" >>written.txt ;;
+    esac
+    echo "did $1"
+    event Stop "" "answer to $1"
+    # A background helper is still using tools.
+    event PostToolUse "" "" '"agent_id":"helper",'
+}
+
+event SessionStart
+echo "fake $source"
+echo "mode $mode"
+[ -n "$first" ] && turn "$first"
+while printf '> ' && read -r line; do
+    case $line in
+    "") ;;
+    /exit) exit 0 ;;
+    /crash) exit 3 ;;
+    *) turn "$line" ;;
+    esac
+done

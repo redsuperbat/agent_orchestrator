@@ -1,0 +1,88 @@
+//! `ao run <thread>`: what runs in an agent's pane. Sets up the worktree, then starts Claude.
+
+use crate::{
+    claude,
+    config::{self, Config},
+    db::{Db, Status, Thread},
+    git,
+};
+use color_eyre::{
+    Result,
+    eyre::{Context, bail, eyre},
+};
+use std::{path::Path, process::Command};
+
+pub fn run(id: &str) -> Result<()> {
+    let db = Db::open(&config::data_dir())?;
+    let thread = db
+        .thread(id)?
+        .ok_or_else(|| eyre!("there is no thread {id}"))?;
+    if let Err(e) = start(&db, &thread) {
+        db.set_status(id, Status::Failed, true)?;
+        // Keep the message, and whatever the failed program printed, on screen.
+        eprintln!("\n\x1b[31m{e:#}\x1b[0m\nPress enter to close.");
+        let _ = std::io::stdin().read_line(&mut String::new());
+    }
+    Ok(())
+}
+
+fn start(db: &Db, t: &Thread) -> Result<()> {
+    let cfg = Config::load()?;
+    if t.needs_setup {
+        set_up(db, &cfg, t)?;
+        db.setup_done(&t.id)?;
+    }
+    let ao = std::env::current_exe()?;
+    let status = in_env(&t.cwd, &cfg.claude)
+        .args(claude::args(t, &ao))
+        .status()
+        .wrap_err_with(|| format!("could not start {}", cfg.claude))?;
+    if !status.success() {
+        bail!("{} stopped with {status}", cfg.claude);
+    }
+    Ok(())
+}
+
+fn set_up(db: &Db, cfg: &Config, t: &Thread) -> Result<()> {
+    let project = db.project_of(&t.id)?;
+    // It exists when an earlier setup got this far and a command below failed.
+    if !Path::new(&t.cwd).exists() {
+        let top = git::toplevel(&project.path)
+            .ok_or_else(|| eyre!("{} is not in a git repository", project.path))?;
+        let (Some(branch), Some(base)) = (&t.branch, &t.base_ref) else {
+            bail!("the thread has no branch to make a worktree for");
+        };
+        println!("Creating worktree {} from {base}", t.cwd);
+        let status = git::add_worktree(&top, &t.cwd, branch, base).status()?;
+        if !status.success() {
+            bail!("git worktree add failed");
+        }
+    }
+    for command in cfg.post_create(&project.path) {
+        println!("$ {command}");
+        let status = Command::new("sh")
+            .args(["-c", command])
+            .current_dir(&t.cwd)
+            .status()?;
+        if !status.success() {
+            bail!("\"{command}\" failed with {status}");
+        }
+    }
+    Ok(())
+}
+
+/// A command in the folder's direnv environment, when it has one.
+fn in_env(dir: &str, program: &str) -> Command {
+    let has_envrc = Path::new(dir)
+        .ancestors()
+        .any(|d| d.join(".envrc").is_file());
+    let mut c = if has_envrc && Command::new("direnv").arg("version").output().is_ok() {
+        let mut c = Command::new("direnv");
+        c.args(["exec", dir, program]);
+        c
+    } else {
+        Command::new(program)
+    };
+    c.current_dir(dir);
+    c
+}
