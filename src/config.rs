@@ -18,6 +18,8 @@ pub struct Config {
     /// Permission mode for new threads.
     pub mode: Mode,
     pub sidebar_width: u16,
+    /// Keep threads named after what they are working on.
+    pub auto_name: bool,
     /// Shell commands run in every new worktree, before Claude starts.
     pub post_create: Vec<String>,
     /// Per-project settings, by the project's path.
@@ -37,6 +39,7 @@ impl Default for Config {
             claude: "claude".into(),
             mode: Mode::Bypass,
             sidebar_width: 34,
+            auto_name: true,
             post_create: Vec::new(),
             project: HashMap::new(),
         }

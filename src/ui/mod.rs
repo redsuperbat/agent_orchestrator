@@ -31,7 +31,8 @@ const KEYS: &[(&str, &str)] = &[
     ("l", "lazygit"),
     ("r", "resume"),
     ("x", "stop the agent"),
-    ("R", "rename"),
+    ("R", "name it after what it is working on"),
+    ("e", "edit the name"),
     ("s", "settle: done with it; again to undo"),
     ("z", "snooze; again to wake"),
     ("v", "list snoozed and settled threads too"),
@@ -103,7 +104,14 @@ fn draw_list(f: &mut Frame, app: &App, area: Rect) {
             }
             Row::Thread(i) => {
                 let t = &app.threads[i];
-                thread_line(t, app.deleting.contains(&t.id), now, width)
+                let (deleting, naming) = (&app.deleting, &app.naming);
+                thread_line(
+                    t,
+                    deleting.contains(&t.id),
+                    naming.contains(&t.id),
+                    now,
+                    width,
+                )
             }
         };
         let style = if app.is_selected(*r) {
@@ -134,15 +142,19 @@ fn draw_list(f: &mut Frame, app: &App, area: Rect) {
     }
 }
 
-fn thread_line(t: &Thread, deleting: bool, now: i64, width: usize) -> Line<'static> {
+fn thread_line(t: &Thread, deleting: bool, naming: bool, now: i64, width: usize) -> Line<'static> {
     let (icon, color) = match t.lifecycle {
         _ if deleting => ("✕", Color::Red),
         Lifecycle::Settled => ("·", DIM),
         Lifecycle::Snoozed => ("z", Color::Magenta),
         Lifecycle::Active => icon(t, now),
     };
-    let age = ago(now - t.status_at);
-    let room = width.saturating_sub(age.len() + 6);
+    let age = if naming {
+        spinner().into()
+    } else {
+        ago(now - t.status_at)
+    };
+    let room = width.saturating_sub(title_width(&age) + 6);
     let title = shorten(&t.title, room);
     let pad = room.saturating_sub(title_width(&title));
     let mut style = Style::new();

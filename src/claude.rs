@@ -1,9 +1,16 @@
 //! Everything specific to Claude Code: how to start it, and what its hooks mean.
 
-use crate::db::{Status, Thread};
+use crate::{
+    db::{self, Status, Thread},
+    run::in_env,
+};
+use color_eyre::{
+    Result,
+    eyre::{Context, bail, eyre},
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::path::Path;
+use std::{path::Path, process::Stdio};
 
 /// Events to report. Passed at launch, so the user's own settings stay untouched; Claude runs
 /// these next to any hooks found there.
@@ -52,6 +59,46 @@ pub fn args(t: &Thread, ao: &Path) -> Vec<String> {
         args.extend(["--".into(), prompt.clone()]);
     }
     args
+}
+
+/// Ask Claude what the thread is about now. It reads a copy of the conversation that isn't saved,
+/// so the session stays as it is, even while its agent works. It gets no tools, whatever the
+/// thread's mode, and a small model, as this runs often.
+pub fn name(t: &Thread, program: &str) -> Result<String> {
+    let session = t
+        .session_id
+        .as_ref()
+        .ok_or_else(|| eyre!("nothing to name it after yet"))?;
+    if !Path::new(&t.cwd).is_dir() {
+        bail!("{} no longer exists", t.cwd);
+    }
+    let prompt = format!(
+        "Name this conversation after what is being worked on right now, in 2 to 6 words, so it \
+         can be told apart in a list. It is now called {:?}: repeat that if it is short and still \
+         fits. Do not continue the work. Reply with the name only.",
+        t.title
+    );
+    let out = in_env(&t.cwd, program)
+        .args(["--print", "--resume", session, "--fork-session"])
+        .args(["--no-session-persistence", "--model", "haiku"])
+        .args(["--tools", "", "--strict-mcp-config"])
+        // The user's hooks are meant for their own sessions.
+        .args(["--settings", r#"{"disableAllHooks":true}"#])
+        .args(["--", &prompt])
+        .stdin(Stdio::null())
+        .output()
+        .wrap_err_with(|| format!("could not start {program}"))?;
+    let answer = String::from_utf8_lossy(&out.stdout);
+    if !out.status.success() {
+        // Claude prints its own errors as the answer.
+        let error = String::from_utf8_lossy(&out.stderr);
+        let reason = [answer.trim(), error.trim()]
+            .into_iter()
+            .find(|s| !s.is_empty());
+        bail!("could not name it: {}", reason.unwrap_or("Claude failed"));
+    }
+    db::title_from(answer.trim().trim_matches(['"', '*', '`', '.']))
+        .ok_or_else(|| eyre!("Claude gave no name"))
 }
 
 /// What Claude sends a hook on stdin; only the parts used here.

@@ -30,7 +30,7 @@ impl Tmux {
         std::fs::create_dir(t.path("home")).unwrap();
         let fake = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-claude");
         t.configure(&format!(
-            "claude = {fake:?}\npost_create = [\"echo ready > setup.txt\"]\n"
+            "claude = {fake:?}\nauto_name = false\npost_create = [\"echo ready > setup.txt\"]\n"
         ));
         t.git(&["init", "-q", "-b", "main"]);
         t.git(&["commit", "-qm", "first", "--allow-empty"]);
@@ -427,13 +427,73 @@ fn renaming_beats_the_prompt() {
     t.tell("/compact");
     t.agent_says("did /compact");
     t.sees("✓ new thread");
-    t.keys(&["R"]);
+    t.keys(&["e"]);
     t.sees("name: new thread");
     t.type_text(" two");
     t.keys(&["Enter"]);
     t.tell("something else");
     t.agent_says("did something else");
     t.sees("✓ new thread two");
+}
+
+#[test]
+fn claude_names_a_thread_when_asked() {
+    let t = Tmux::start();
+    t.thread("alpha");
+    t.keys(&["R"]);
+    t.sees("no name today");
+    t.sees("✓ alpha");
+    t.write("name", b"\"Fence repairs\"\n");
+    t.keys(&["R"]);
+    t.sees("✓ Fence repairs");
+    // The agent beside it didn't notice.
+    t.tell("more");
+    t.agent_says("did more");
+    t.sees("✓ Fence repairs");
+}
+
+#[test]
+fn a_thread_without_a_prompt_cannot_be_named_by_claude() {
+    let t = Tmux::start();
+    t.keys(&["n"]);
+    t.sees("New thread");
+    t.keys(&["Enter"]);
+    t.sees("● new thread");
+    t.keys(&["R"]);
+    t.sees("nothing to name it");
+}
+
+#[test]
+fn names_follow_the_work_until_the_user_types_one() {
+    let t = Tmux::shell();
+    let config = std::fs::read_to_string(t.path("home/config.toml")).unwrap();
+    t.configure(&config.replace("auto_name = false\n", ""));
+    t.write("name", b"Fence repairs\n");
+    t.open();
+    t.keys(&["a"]);
+    t.sees("Add a project");
+    t.keys(&["Enter"]);
+    t.sees(" repo");
+    t.begin("alpha");
+    t.sees("✓ Fence repairs");
+    // Names are dated by the second.
+    std::thread::sleep(Duration::from_millis(1100));
+    t.write("name", b"Gate paint\n");
+    t.tell("more");
+    t.sees("✓ Gate paint");
+
+    t.keys(&["e"]);
+    t.sees("name: Gate paint");
+    t.type_text(" job");
+    t.keys(&["Enter"]);
+    t.sees("✓ Gate paint job");
+    t.write("name", b"Something else\n");
+    t.tell("again");
+    t.agent_says("did again");
+    std::thread::sleep(Duration::from_secs(3));
+    t.sees("✓ Gate paint job");
+    t.keys(&["R"]);
+    t.sees("✓ Something else");
 }
 
 #[test]

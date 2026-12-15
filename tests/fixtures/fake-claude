@@ -3,6 +3,11 @@
 # given, the way Claude would.
 here=$(dirname "$0")
 for arg in "$@"; do
+    case $arg in
+    --print) print=1 ;;
+    --fork-session) fork=1 ;;
+    --no-session-persistence) unsaved=1 ;;
+    esac
     case $last in
     --session-id) session=$arg source=startup ;;
     --resume) session=$arg source=resume ;;
@@ -12,6 +17,13 @@ for arg in "$@"; do
     esac
     last=$arg
 done
+
+# Asked for a name: the test put it in a file.
+if [ -n "$print" ]; then
+    [ "$source$fork$unsaved" = resume11 ] || { echo "would change the session"; exit 1; }
+    cat name 2>/dev/null || { echo "no name today"; exit 1; }
+    exit
+fi
 
 # event NAME [PROMPT] [MESSAGE] [EXTRA FIELDS]
 event() {

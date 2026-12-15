@@ -102,7 +102,7 @@ fn direnv_allows(dir: &Path) -> bool {
 }
 
 /// A command in the folder's direnv environment, when it has one.
-fn in_env(dir: &str, program: &str) -> Command {
+pub fn in_env(dir: &str, program: &str) -> Command {
     let has_envrc = Path::new(dir)
         .ancestors()
         .any(|d| d.join(".envrc").is_file());

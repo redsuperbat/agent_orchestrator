@@ -104,7 +104,7 @@ pub struct Thread {
     pub id: String,
     pub project_id: i64,
     pub title: String,
-    /// The user named it, so prompts no longer do.
+    /// The user named it, so it isn't named automatically.
     pub title_custom: bool,
     pub mode: Mode,
     /// The last Claude session that got a prompt; only those can be resumed.
@@ -125,6 +125,9 @@ pub struct Thread {
     pub snooze_until: Option<i64>,
     pub updated_at: i64,
 }
+
+/// A turn this old says enough to name the thread after it.
+const NAME_AFTER_SECS: i64 = 20;
 
 /// Claude's trust dialog runs no hook, so a thread starting for this long probably shows it.
 const STARTING_SECS: i64 = 10;
@@ -220,8 +223,15 @@ CREATE INDEX turns_by_thread ON turns(thread_id, id);
 CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 ";
 
+/// When each thread was last named after its conversation. The ones from before this wait for
+/// their next turn, instead of all being named at once.
+const NAMED_AT: &str = "
+ALTER TABLE threads ADD COLUMN named_at INTEGER NOT NULL DEFAULT 0;
+UPDATE threads SET named_at = unixepoch();
+";
+
 /// One entry per schema version; append, never edit.
-const MIGRATIONS: &[&str] = &[SCHEMA];
+const MIGRATIONS: &[&str] = &[SCHEMA, NAMED_AT];
 
 const THREAD_COLUMNS: &str = "id, project_id, title, title_custom, mode, session_id, pane_id, cwd, \
     branch, base_ref, owns_worktree, needs_setup, initial_prompt, status, status_at, unread, \
@@ -408,8 +418,8 @@ impl Db {
         let tx = self.0.unchecked_transaction()?;
         tx.execute(
             "INSERT INTO threads (id, project_id, title, title_custom, mode, session_id, cwd, status, \
-             status_at, created_at, updated_at) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'stopped', ?8, ?9, ?8)",
+             status_at, created_at, updated_at, named_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'stopped', ?8, ?9, ?8, ?9)",
             params![
                 id,
                 project_id,
@@ -451,6 +461,43 @@ impl Db {
             [title, id],
         )?;
         Ok(())
+    }
+
+    /// Name a thread after its conversation, unless it got another name since `t` was read.
+    pub fn set_generated_title(&self, t: &Thread, title: &str) -> Result<()> {
+        self.0.execute(
+            "UPDATE threads SET title = ?, title_custom = 0 \
+             WHERE id = ? AND title = ? AND title_custom = ?",
+            params![title, t.id, t.title, t.title_custom],
+        )?;
+        Ok(())
+    }
+
+    pub fn naming(&self, id: &str) -> Result<()> {
+        self.0.execute(
+            "UPDATE threads SET named_at = ? WHERE id = ?",
+            params![now(), id],
+        )?;
+        Ok(())
+    }
+
+    /// A thread whose name may be out of date: its last turn ended after it was named, or started
+    /// after that and has been running for a while. Leaves out those the user named.
+    pub fn next_to_name(&self) -> Result<Option<String>> {
+        Ok(self
+            .0
+            .prepare_cached(
+                "SELECT t.id FROM threads t JOIN turns u \
+                 ON u.id = (SELECT max(id) FROM turns WHERE thread_id = t.id) \
+                 WHERE NOT t.title_custom AND t.lifecycle != 'settled' \
+                 AND CASE WHEN u.ended_at IS NULL \
+                 THEN u.started_at <= ?1 - ?2 \
+                 AND t.named_at <= u.started_at \
+                 ELSE t.named_at < u.ended_at END \
+                 ORDER BY t.named_at LIMIT 1",
+            )?
+            .query_row(params![now(), NAME_AFTER_SECS], |r| r.get(0))
+            .optional()?)
     }
 
     /// The agent is about to start; its pane isn't known yet.

@@ -1,6 +1,7 @@
 //! The s.into_iter().any(|id| !(self.viewedebar's state, and what its keys do.
 
 use crate::{
+    claude,
     config::{self, Config},
     db::{self, Db, Lifecycle, Mode, NewThread, Project, Status, Thread, Turn},
     diff::{self, Comment, Source},
@@ -234,6 +235,11 @@ enum Job {
         thread: String,
         result: Result<()>,
     },
+    Named {
+        /// As it was when asked.
+        thread: Box<Thread>,
+        result: Result<String>,
+    },
 }
 
 pub struct Notice {
@@ -259,6 +265,8 @@ pub struct App {
     pub notice: Option<Notice>,
     pub comments: HashMap<String, Vec<Comment>>,
     pub deleting: HashSet<String>,
+    /// Threads Claude is thinking of a name for.
+    pub naming: HashSet<String>,
     jobs: (Sender<Job>, Receiver<Job>),
     /// Someone is looking at our window.
     viewed: bool,
@@ -287,6 +295,7 @@ impl App {
             notice: None,
             comments: HashMap::new(),
             deleting: HashSet::new(),
+            naming: HashSet::new(),
             jobs: mpsc::channel(),
             viewed: true,
             needing: HashSet::new(),
@@ -397,7 +406,7 @@ impl App {
             std::io::stdout().flush()?;
         }
         self.needing = needing;
-        Ok(())
+        self.name_next()
     }
 
     fn needing_now(&self) -> HashSet<String> {
@@ -669,6 +678,10 @@ impl App {
                 self.stop(&t)?;
             }
             KeyCode::Char('R') => {
+                let t = self.thread()?;
+                self.name(t)?;
+            }
+            KeyCode::Char('e') => {
                 let title = self.thread()?.title;
                 self.open(Modal::Rename(input(&title)))?;
             }
@@ -763,6 +776,36 @@ impl App {
         self.stop(&t)?;
         self.say(format!("Settled \"{}\"", t.title));
         Ok(())
+    }
+
+    /// Have Claude name the thread after its conversation.
+    fn name(&mut self, t: Thread) -> Result<()> {
+        if t.session_id.is_none() {
+            bail!("nothing to name it after yet: e types a name");
+        }
+        if !self.naming.insert(t.id.clone()) {
+            return Ok(());
+        }
+        self.db.naming(&t.id)?;
+        let (program, done) = (self.cfg.claude.clone(), self.jobs.0.clone());
+        std::thread::spawn(move || {
+            let result = claude::name(&t, &program);
+            let thread = Box::new(t);
+            let _ = done.send(Job::Named { thread, result });
+        });
+        Ok(())
+    }
+
+    /// Keep names in step with the work, one thread at a time.
+    fn name_next(&mut self) -> Result<()> {
+        if !self.cfg.auto_name || !self.naming.is_empty() {
+            return Ok(());
+        }
+        let next = self.db.next_to_name()?;
+        match next.and_then(|id| self.threads.iter().find(|t| t.id == id)) {
+            Some(t) if !self.deleting.contains(&t.id) => self.name(t.clone()),
+            _ => Ok(()),
+        }
     }
 
     fn rename_key(&mut self, key: KeyEvent) -> Result<()> {
@@ -1329,6 +1372,11 @@ impl App {
                 result?;
                 self.db.delete_thread(&thread)?;
                 self.comments.remove(&thread);
+                self.refresh()
+            }
+            Job::Named { thread, result } => {
+                self.naming.remove(&thread.id);
+                self.db.set_generated_title(&thread, &result?)?;
                 self.refresh()
             }
         }
