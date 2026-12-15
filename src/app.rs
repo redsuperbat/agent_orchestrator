@@ -5,6 +5,7 @@ use crate::{
     db::{self, Db, Lifecycle, Mode, NewThread, Project, Status, Thread, Turn},
     diff::{self, Comment, Source},
     git,
+    session::{self, Session},
     tmux::Screen,
     ui,
 };
@@ -56,6 +57,7 @@ pub enum Modal {
     AddProject(TextArea<'static>),
     Snooze,
     NewThread(Box<Form>),
+    Import(Box<Import>),
     Delete(Box<Delete>),
     Diff(Box<DiffView>),
 }
@@ -123,10 +125,40 @@ impl Form {
     }
 }
 
-pub enum Load {
+/// The list of Claude sessions to import one from.
+pub struct Import {
+    pub project: Project,
+    pub filter: TextArea<'static>,
+    pub load: Load<Session>,
+    /// The selected one, among those that match the filter.
+    pub at: usize,
+}
+
+impl Import {
+    pub fn matches(&self) -> Vec<&Session> {
+        let Load::Ready(sessions) = &self.load else {
+            return Vec::new();
+        };
+        let wanted = text(&self.filter).to_lowercase();
+        let has = |s: &str| s.to_lowercase().contains(&wanted);
+        let sessions = sessions.iter();
+        sessions.filter(|s| has(&s.title) || has(&s.cwd)).collect()
+    }
+}
+
+pub enum Load<T> {
     Loading,
     Failed(String),
-    Ready(Vec<diff::File>),
+    Ready(Vec<T>),
+}
+
+impl<T> From<Result<Vec<T>>> for Load<T> {
+    fn from(result: Result<Vec<T>>) -> Self {
+        match result {
+            Ok(items) => Self::Ready(items),
+            Err(e) => Self::Failed(format!("{e:#}")),
+        }
+    }
 }
 
 pub struct DiffView {
@@ -135,7 +167,7 @@ pub struct DiffView {
     /// Other threads work in the same folder.
     pub shared: bool,
     pub source: Source,
-    pub load: Load,
+    pub load: Load<diff::File>,
     pub file: usize,
     pub line: usize,
     pub top: usize,
@@ -191,6 +223,10 @@ enum Job {
         thread: String,
         source: Source,
         result: Result<Vec<diff::File>>,
+    },
+    Sessions {
+        project: i64,
+        result: Result<Vec<Session>>,
     },
     Deleted {
         thread: String,
@@ -522,6 +558,9 @@ impl App {
                     input.insert_str(text.replace("\r\n", "\n").replace('\r', "\n"));
                     self.update_search()?;
                 }
+                if let Some(Modal::Import(i)) = &mut self.modal {
+                    i.at = 0;
+                }
                 Ok(())
             }
             event => match event.as_key_press_event() {
@@ -542,6 +581,7 @@ impl App {
                 Field::Base => Some(&mut f.base),
                 _ => None,
             },
+            Modal::Import(i) => Some(&mut i.filter),
             _ => None,
         }
     }
@@ -576,6 +616,7 @@ impl App {
             Some(Modal::AddProject(_)) => self.project_key(key),
             Some(Modal::Snooze) => self.snooze_key(key),
             Some(Modal::NewThread(_)) => self.form_key(key),
+            Some(Modal::Import(_)) => self.import_key(key),
             Some(Modal::Delete(_)) => self.delete_key(key),
             Some(Modal::Diff(_)) => self.diff_key(key),
         }
@@ -595,6 +636,7 @@ impl App {
                 self.refresh()?;
             }
             KeyCode::Char('n') => self.new_thread()?,
+            KeyCode::Char('i') => self.import()?,
             KeyCode::Char('a') => {
                 let here = std::env::current_dir()?.to_string_lossy().into_owned();
                 let path = git::toplevel(&here).unwrap_or(here);
@@ -811,7 +853,8 @@ impl App {
         }
     }
 
-    fn new_thread(&mut self) -> Result<()> {
+    /// The selected project or the selected thread's, by index.
+    fn current_project(&self) -> Result<usize> {
         if self.projects.is_empty() {
             bail!("add a project first, with a");
         }
@@ -820,6 +863,11 @@ impl App {
             _ => self.selected_thread().map(|t| t.project_id),
         };
         let index = self.projects.iter().position(|p| Some(p.id) == project_id);
+        Ok(index.unwrap_or(0))
+    }
+
+    fn new_thread(&mut self) -> Result<()> {
+        let index = self.current_project()?;
         let mut form = Form {
             field: Field::Prompt,
             project: 0,
@@ -830,7 +878,7 @@ impl App {
             base: input(""),
             error: None,
         };
-        form.set_project(index.unwrap_or(0), &self.projects);
+        form.set_project(index, &self.projects);
         self.open(Modal::NewThread(Box::new(form)))
     }
 
@@ -922,6 +970,63 @@ impl App {
         self.selected = Some(Sel::Thread(id));
         self.launch(&t)?;
         self.screen.focus_agent()
+    }
+
+    // Importing
+
+    fn import(&mut self) -> Result<()> {
+        let project = self.projects[self.current_project()?].clone();
+        let (id, path, done) = (project.id, project.path.clone(), self.jobs.0.clone());
+        self.open(Modal::Import(Box::new(Import {
+            project,
+            filter: input(""),
+            load: Load::Loading,
+            at: 0,
+        })))?;
+        // There can be hundreds of sessions to look at.
+        std::thread::spawn(move || {
+            let mut roots = git::worktrees(&path);
+            roots.push(path);
+            let result = session::list(&roots);
+            let _ = done.send(Job::Sessions {
+                project: id,
+                result,
+            });
+        });
+        Ok(())
+    }
+
+    fn import_key(&mut self, key: KeyEvent) -> Result<()> {
+        let Some(Modal::Import(i)) = &mut self.modal else {
+            return Ok(());
+        };
+        let last = i.matches().len().saturating_sub(1);
+        match key.code {
+            KeyCode::Esc => return self.close_modal(),
+            KeyCode::Down => i.at = (i.at + 1).min(last),
+            KeyCode::Up => i.at = i.at.saturating_sub(1),
+            KeyCode::PageDown => i.at = (i.at + 10).min(last),
+            KeyCode::PageUp => i.at = i.at.saturating_sub(10),
+            KeyCode::Enter => {
+                let Some(s) = i.matches().get(i.at).copied() else {
+                    return Ok(());
+                };
+                let mode = s.mode.unwrap_or(self.cfg.mode);
+                let id = self.db.import_thread(i.project.id, mode, s, &s.turns()?)?;
+                // A search could hide the new thread.
+                self.filter = None;
+                self.close_modal()?;
+                self.selected = Some(Sel::Thread(id));
+                self.refresh()?;
+                self.say("Imported: press enter to resume it");
+            }
+            _ => {
+                if i.filter.input(key) {
+                    i.at = 0;
+                }
+            }
+        }
+        Ok(())
     }
 
     // Deleting
@@ -1165,10 +1270,22 @@ impl App {
                     && d.thread.id == thread
                     && d.source == source
                 {
-                    d.load = match result {
-                        Ok(files) => Load::Ready(files),
-                        Err(e) => Load::Failed(format!("{e:#}")),
+                    d.load = result.into();
+                }
+                Ok(())
+            }
+            Job::Sessions { project, result } => {
+                let threads = self.db.threads()?;
+                if let Some(Modal::Import(i)) = &mut self.modal
+                    && i.project.id == project
+                {
+                    let is_new = |s: &Session| {
+                        let mut known = threads.iter().filter_map(|t| t.session_id.as_ref());
+                        !known.any(|id| *id == s.id)
                     };
+                    i.load = result
+                        .map(|all| all.into_iter().filter(is_new).collect())
+                        .into();
                 }
                 Ok(())
             }

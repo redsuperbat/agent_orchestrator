@@ -1,5 +1,6 @@
 //! Projects, threads and turns in SQLite. The UI and every hook process open it separately.
 
+use crate::session::{self, Session};
 use color_eyre::{Result, eyre::bail};
 use rusqlite::{
     Connection, OptionalExtension, Row, params,
@@ -392,6 +393,50 @@ impl Db {
                 now
             ],
         )?;
+        Ok(id)
+    }
+
+    /// Add a stopped thread that continues a session Claude already has.
+    pub fn import_thread(
+        &self,
+        project_id: i64,
+        mode: Mode,
+        s: &Session,
+        turns: &[session::Turn],
+    ) -> Result<String> {
+        let id = uuid::Uuid::new_v4().to_string();
+        let tx = self.0.unchecked_transaction()?;
+        tx.execute(
+            "INSERT INTO threads (id, project_id, title, title_custom, mode, session_id, cwd, status, \
+             status_at, created_at, updated_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'stopped', ?8, ?9, ?8)",
+            params![
+                id,
+                project_id,
+                s.title,
+                s.title_custom,
+                mode,
+                s.id,
+                s.cwd,
+                s.updated_at,
+                now()
+            ],
+        )?;
+        for t in turns {
+            tx.execute(
+                "INSERT INTO turns (thread_id, prompt, last_message, outcome, started_at, ended_at) \
+                 VALUES (?, ?, ?, ?, ?, ?)",
+                params![
+                    id,
+                    t.prompt,
+                    t.last_message,
+                    Status::Done,
+                    t.started_at,
+                    t.ended_at
+                ],
+            )?;
+        }
+        tx.commit()?;
         Ok(id)
     }
 

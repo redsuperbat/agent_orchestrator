@@ -7,6 +7,7 @@ mod diff;
 mod git;
 mod hook;
 mod run;
+mod session;
 mod tmux;
 mod ui;
 

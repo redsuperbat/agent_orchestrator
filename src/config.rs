@@ -88,6 +88,13 @@ pub fn data_dir() -> PathBuf {
     dir("XDG_DATA_HOME", ".local/share")
 }
 
+/// Where Claude Code keeps its own files.
+pub fn claude_dir() -> PathBuf {
+    std::env::var_os("CLAUDE_CONFIG_DIR")
+        .filter(|dir| !dir.is_empty())
+        .map_or_else(|| home().join(".claude"), PathBuf::from)
+}
+
 fn home() -> PathBuf {
     std::env::home_dir().unwrap_or_else(|| PathBuf::from("/"))
 }

@@ -21,6 +21,7 @@ Run `ao` inside tmux. Press `a` to add a project, then `n` to start a thread.
 | `enter` | Go to the agent; resumes it when stopped |
 | `tab` | Next thread that needs you |
 | `n` | New thread, optionally in a new worktree |
+| `i` | Import a Claude Code session as a thread |
 | `a` | Add a project |
 | `d` | Review changes |
 | `l` | Open lazygit in the thread's folder |
@@ -34,6 +35,12 @@ Run `ao` inside tmux. Press `a` to add a project, then `n` to start a thread.
 | `q` | Quit; agents keep running |
 
 To get back from the agent to the sidebar, use your tmux keys for moving between panes.
+
+### Importing
+
+`i` lists the Claude Code sessions started in the project's folder, below it, or in one of its git worktrees. The one you pick becomes a stopped thread with its earlier prompts; `enter` resumes it, in the permission mode it last had. Close the session elsewhere first, or two agents will write to the same conversation.
+
+Sessions are left out when they are a thread already, never got a prompt, ran from a script (`claude -p`), or when their folder is gone. Turns from before the import have no diff.
 
 ### Reviewing
 

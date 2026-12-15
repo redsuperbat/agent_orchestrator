@@ -182,6 +182,13 @@ pub fn worktree_path(top: &str, branch: &str) -> String {
     format!("{top}__worktrees/{}", branch.replace('/', "-"))
 }
 
+/// Every checkout of the repository `dir` is in, the main one included.
+pub fn worktrees(dir: &str) -> Vec<String> {
+    let list = run(dir, &["worktree", "list", "--porcelain"]).unwrap_or_default();
+    let paths = list.lines().filter_map(|l| l.strip_prefix("worktree "));
+    paths.map(String::from).collect()
+}
+
 /// Why this worktree can't be made, checked before anything is created.
 pub fn check_worktree(top: &str, branch: &str, base: &str) -> Result<()> {
     if run(top, &["check-ref-format", "--branch", branch]).is_err() {

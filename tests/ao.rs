@@ -35,9 +35,10 @@ impl Tmux {
         t.git(&["init", "-q", "-b", "main"]);
         t.git(&["commit", "-qm", "first", "--allow-empty"]);
         let home = format!("AO_HOME={}", t.path("home"));
+        let claude = format!("CLAUDE_CONFIG_DIR={}", t.path("claude"));
         let repo = t.path("repo");
         let mut args = vec!["new-session", "-d", "-s", "main", "-x", "120", "-y", "40"];
-        args.extend(["-c", &repo, "-e", &home, "sh"]);
+        args.extend(["-c", &repo, "-e", &home, "-e", &claude, "sh"]);
         assert!(t.command(&args).status().unwrap().success());
         t
     }
@@ -71,6 +72,16 @@ impl Tmux {
 
     fn write(&self, name: &str, text: &[u8]) {
         std::fs::write(Path::new(&self.path("repo")).join(name), text).unwrap();
+    }
+
+    /// A session Claude ran earlier in a folder, as it records them.
+    fn session(&self, folder: &str, id: &str, lines: &[&str]) {
+        let cwd = self.path(folder);
+        let name = cwd.replace(|c: char| !c.is_ascii_alphanumeric(), "-");
+        let dir = Path::new(&self.path("claude")).join("projects").join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        let text = lines.join("\n").replace("CWD", &cwd);
+        std::fs::write(dir.join(format!("{id}.jsonl")), text).unwrap();
     }
 
     fn git(&self, args: &[&str]) -> String {
@@ -440,6 +451,103 @@ fn deleting_takes_a_yes_and_keeps_the_projects_files() {
     t.keys(&["D"]);
     t.sees("No projects yet");
     assert!(Path::new(&t.path("repo/written.txt")).exists());
+}
+
+// Importing
+
+const PROMPT: &str = r#"{"type":"user","cwd":"CWD","entrypoint":"cli","origin":{"kind":"human"},"timestamp":"2026-12-01T10:00:00.000Z","message":{"role":"user","content":"mend the fence"}}"#;
+const ANSWER: &str = r#"{"type":"assistant","cwd":"CWD","timestamp":"2026-12-01T10:01:00.000Z","message":{"role":"assistant","content":[{"type":"text","text":"The fence is mended"}]}}"#;
+const TITLE: &str = r#"{"type":"ai-title","aiTitle":"Fence repairs"}"#;
+
+#[test]
+fn an_imported_session_can_be_searched_and_resumed() {
+    let t = Tmux::start();
+    let id = "11111111-1111-4111-8111-111111111111";
+    let lines = [
+        r#"{"type":"permission-mode","permissionMode":"plan"}"#,
+        r#"{"type":"user","cwd":"CWD","isMeta":true,"message":{"role":"user","content":"not a prompt"}}"#,
+        PROMPT,
+        r#"{"type":"user","cwd":"CWD","toolUseResult":{},"message":{"role":"user","content":[{"type":"tool_result","content":"a tool's output"}]}}"#,
+        ANSWER,
+        r#"{"type":"user","cwd":"CWD","origin":{"kind":"human"},"message":{"role":"user","content":"<command-message>paint</command-message>\n<command-name>/paint</command-name>\n<command-args>it green</command-args>"}}"#,
+        r#"{"type":"assistant","cwd":"CWD","message":{"role":"assistant","content":[{"type":"text","text":"It is green now"}]}}"#,
+        TITLE,
+        r#"{"type":"assistant","cwd":"CW"#,
+    ];
+    t.session("repo", id, &lines);
+
+    t.keys(&["i"]);
+    t.sees("Fence repairs");
+    t.keys(&["Enter"]);
+    t.sees("○ Fence repairs");
+    t.wait("last turn", |_, right| {
+        in_order(
+            right,
+            &["enter to resume", "/paint it green", "It is green now"],
+        )
+    });
+    t.keys(&["/"]);
+    t.type_text("mend the");
+    t.sees("○ Fence repairs");
+    t.type_text("not a prompt");
+    t.misses("Fence repairs");
+    t.keys(&["Escape"]);
+
+    // It is a thread now.
+    t.keys(&["i"]);
+    t.sees("No sessions to import");
+    t.keys(&["Escape"]);
+    t.misses("No sessions to import");
+
+    t.keys(&["Enter"]);
+    t.agent_says("fake resume");
+    t.agent_says(&format!("session {id}"));
+    t.agent_says("mode plan");
+    t.tell("more");
+    t.agent_says("did more");
+    t.sees("✓ Fence repairs");
+}
+
+#[test]
+fn only_the_projects_resumable_sessions_are_listed() {
+    let t = Tmux::start();
+    let id = |n: u8| format!("{n}1111111-1111-4111-8111-111111111111");
+    let titled = |title: &str| TITLE.replace("Fence repairs", title);
+    let tree = t.path("elsewhere");
+    t.git(&["worktree", "add", "-q", "-b", "side", &tree]);
+    std::fs::create_dir(t.path("repo/sub")).unwrap();
+    std::fs::create_dir(t.path("repo-two")).unwrap();
+    let script = PROMPT.replace("\"cli\"", "\"sdk-cli\"");
+    t.session("repo", &id(1), &[PROMPT, ANSWER]);
+    t.session("repo/sub", &id(2), &[PROMPT, &titled("Below")]);
+    t.session("elsewhere", &id(3), &[PROMPT, &titled("Worktree")]);
+    t.session("repo-two", &id(4), &[PROMPT, &titled("Neighbour")]);
+    t.session("repo/gone", &id(5), &[PROMPT, &titled("Gone")]);
+    t.session("repo", &id(6), &[&script, &titled("Script")]);
+    t.session("repo", &id(7), &[&titled("Empty")]);
+
+    t.keys(&["i"]);
+    // Without a title, the first prompt is used.
+    t.wait("three sessions", |left, _| {
+        ["mend the fence", "Below", "Worktree"]
+            .iter()
+            .all(|s| left.contains(s))
+            && !["Neighbour", "Gone", "Script", "Empty"]
+                .iter()
+                .any(|s| left.contains(s))
+    });
+    t.type_text("workt");
+    t.misses("Below");
+    t.keys(&["Enter"]);
+    t.sees("○ Worktree");
+    t.wait("its folder", |_, right| right.contains("elsewhere"));
+
+    // The worktree isn't ao's to delete.
+    t.keys(&["D"]);
+    t.sees("Delete \"Worktree\"?");
+    t.keys(&["y"]);
+    t.misses("Worktree");
+    assert!(Path::new(&tree).exists());
 }
 
 // Worktrees

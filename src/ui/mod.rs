@@ -3,7 +3,7 @@
 mod diff;
 
 use crate::{
-    app::{App, Delete, Field, Form, Modal, Row, snooze_options},
+    app::{App, Delete, Field, Form, Import, Load, Modal, Row, snooze_options},
     db::{self, Lifecycle, Status, Thread},
 };
 use ratatui::{
@@ -24,6 +24,7 @@ const KEYS: &[(&str, &str)] = &[
     ("enter", "go to the agent; resumes it when stopped"),
     ("tab", "next thread that needs you"),
     ("n", "new thread"),
+    ("i", "import a Claude session as a thread"),
     ("a", "add a project"),
     ("d", "review changes"),
     ("l", "lazygit"),
@@ -58,6 +59,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
             f.render_widget(hint(app, "enter add · esc cancel"), row(inner, 2));
         }
         Some(Modal::NewThread(form)) => draw_form(f, area, app, form),
+        Some(Modal::Import(i)) => draw_import(f, area, app, i),
         Some(Modal::Delete(d)) => draw_delete(f, area, d),
         _ => {}
     }
@@ -314,6 +316,63 @@ fn draw_form(f: &mut Frame, area: Rect, app: &App, form: &Form) {
         None => keys.fg(DIM).into(),
     };
     f.render_widget(line, bottom);
+}
+
+fn draw_import(f: &mut Frame, area: Rect, app: &App, import: &Import) {
+    let title = format!(" Import a Claude session into {} ", import.project.name);
+    let inner = popup(f, area, &title, 100, area.height.saturating_sub(8).min(30));
+    let [search, _, list, _, bottom] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Min(0),
+        Constraint::Length(1),
+        Constraint::Length(1),
+    ])
+    .areas(inner);
+    draw_input(f, search, "search: ", &import.filter);
+    let keys = "type to search · ↑↓ select · enter import · esc cancel";
+    f.render_widget(hint(app, keys), bottom);
+
+    let sessions = import.matches();
+    let note = match &import.load {
+        Load::Loading => "Loading…".fg(DIM),
+        Load::Failed(e) => e.as_str().red(),
+        Load::Ready(all) if all.is_empty() => "No sessions to import".fg(DIM),
+        Load::Ready(_) if sessions.is_empty() => "No matches".fg(DIM),
+        Load::Ready(_) => "".into(),
+    };
+    f.render_widget(note, list);
+    let now = db::now();
+    let top = (import.at + 1).saturating_sub(list.height as usize);
+    for (i, s) in sessions.iter().enumerate().skip(top) {
+        let y = (i - top) as u16;
+        if y >= list.height {
+            break;
+        }
+        let row = row(list, y);
+        let width = row.width as usize;
+        // Only worth showing when it isn't the project's own folder.
+        let folder = if s.cwd == import.project.path {
+            String::new()
+        } else {
+            let name = std::path::Path::new(&s.cwd).file_name();
+            let name = name.unwrap_or_default().to_string_lossy();
+            format!("  {}", shorten(&name, width / 3))
+        };
+        let room = width.saturating_sub(6 + title_width(&folder));
+        let title = shorten(&s.title, room);
+        let pad = room.saturating_sub(title_width(&title));
+        let line = Line::from(vec![
+            format!("{:>4}  ", ago(now - s.updated_at)).fg(DIM),
+            title.into(),
+            " ".repeat(pad).into(),
+            folder.fg(DIM),
+        ]);
+        if i == import.at {
+            f.buffer_mut().set_style(row, Style::new().bg(SELECTED));
+        }
+        f.render_widget(line, row);
+    }
 }
 
 fn draw_delete(f: &mut Frame, area: Rect, d: &Delete) {

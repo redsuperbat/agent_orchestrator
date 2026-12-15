@@ -49,6 +49,7 @@ turn() {
 event SessionStart
 echo "fake $source"
 echo "mode $mode"
+echo "session $session"
 [ -n "$first" ] && turn "$first"
 while printf '> ' && read -r line; do
     case $line in
