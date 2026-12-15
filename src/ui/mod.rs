@@ -24,6 +24,7 @@ const KEYS: &[(&str, &str)] = &[
     ("enter", "go to the agent; resumes it when stopped"),
     ("tab", "next thread that needs you"),
     ("n", "new thread"),
+    ("N", "new thread without a project"),
     ("i", "import a Claude session as a thread"),
     ("a", "add a project"),
     ("d", "review changes"),
@@ -75,10 +76,11 @@ fn hint<'a>(app: &'a App, keys: &'a str) -> Line<'a> {
 
 fn draw_list(f: &mut Frame, app: &App, area: Rect) {
     let rows = app.rows();
-    if app.projects.is_empty() {
+    if app.is_empty() {
         let text = vec![
             "No projects yet".bold().into(),
-            Line::from("Press a to add one.").fg(DIM),
+            Line::from("Press a to add one, or n to").fg(DIM),
+            Line::from("start a thread without one.").fg(DIM),
         ];
         f.render_widget(Paragraph::new(text), area.inner(Margin::new(1, 0)));
         return;
@@ -380,6 +382,10 @@ fn draw_delete(f: &mut Frame, area: Rect, d: &Delete) {
     if d.thread.owns_worktree {
         let branch = d.thread.branch.as_deref().unwrap_or_default();
         lines.push(format!("Also deletes its worktree and branch {branch}:").into());
+        lines.push(d.thread.cwd.clone().fg(DIM).into());
+    }
+    if d.owns_folder {
+        lines.push("Also deletes its folder:".into());
         lines.push(d.thread.cwd.clone().fg(DIM).into());
     }
     let shown = 12;

@@ -453,6 +453,88 @@ fn deleting_takes_a_yes_and_keeps_the_projects_files() {
     assert!(Path::new(&t.path("repo/written.txt")).exists());
 }
 
+// Threads without a project
+
+#[test]
+fn a_thread_without_a_project_from_start_to_delete() {
+    let t = Tmux::shell();
+    // Even when ao's own folder is in a repository, such as a home folder kept in git.
+    let mut init = Command::new("git");
+    init.args(["init", "-q", &t.path("home")]);
+    assert!(init.status().unwrap().success());
+    t.open();
+    t.sees("No projects yet");
+    t.keys(&["n"]);
+    t.sees("New thread");
+    t.sees("No project ");
+    t.misses("Work in");
+    t.type_text("write one");
+    t.keys(&["Enter"]);
+    t.agent_says("did write one");
+    t.wait("group", |left, _| {
+        in_order(left, &["No project", "✓ write one"])
+    });
+    let scratch = t.path("home/scratch");
+    let folders = || -> Vec<_> {
+        let entries = std::fs::read_dir(&scratch).unwrap();
+        entries.map(|e| e.unwrap().path()).collect()
+    };
+    let folder = folders().remove(0);
+    let name = folder.file_name().unwrap().to_str().unwrap();
+    assert!(name.starts_with("write-one-"), "{name}");
+    assert!(folder.join("written.txt").exists());
+    t.keys(&["d"]);
+    t.sees("not in a git repository");
+
+    t.begin("alpha");
+    t.agent_says("did alpha");
+    t.sees("✓ alpha");
+    assert_eq!(folders().len(), 2);
+    // Nothing is in this one, so a yes is enough.
+    t.keys(&["D"]);
+    t.sees("Also deletes its folder");
+    t.keys(&["y"]);
+    t.misses("alpha");
+    assert_eq!(folders(), std::slice::from_ref(&folder));
+
+    t.keys(&["D"]);
+    t.sees("  written.txt");
+    t.keys(&["y", "Enter"]);
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(folder.exists());
+    t.keys(&["BSpace"]);
+    t.type_text("delete");
+    t.keys(&["Enter"]);
+    t.sees("No projects yet");
+    assert!(folders().is_empty());
+}
+
+#[test]
+fn threads_without_a_project_come_after_the_projects() {
+    let t = Tmux::start();
+    t.misses("No project");
+    t.keys(&["N"]);
+    t.sees("No project ");
+    t.type_text("alpha");
+    t.keys(&["Enter"]);
+    t.agent_says("did alpha");
+    t.wait("order", |left, _| {
+        in_order(left, &[" repo", "No project", "✓ alpha"])
+    });
+    // The empty project can still be selected, and a new thread goes there.
+    t.keys(&["g"]);
+    t.thread("beta");
+    t.wait("order", |left, _| {
+        in_order(left, &[" repo", "✓ beta", "No project", "✓ alpha"])
+    });
+    // In the form, the choice wraps around to it.
+    t.keys(&["n"]);
+    t.sees("Work in");
+    t.keys(&["Tab", "Right"]);
+    t.misses("Work in");
+    t.keys(&["Escape"]);
+}
+
 // Importing
 
 const PROMPT: &str = r#"{"type":"user","cwd":"CWD","entrypoint":"cli","origin":{"kind":"human"},"timestamp":"2026-12-01T10:00:00.000Z","message":{"role":"user","content":"mend the fence"}}"#;

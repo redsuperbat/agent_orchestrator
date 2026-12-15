@@ -11,7 +11,7 @@ use crate::{
 };
 use color_eyre::{
     Result,
-    eyre::{bail, eyre},
+    eyre::{Context, bail, eyre},
 };
 use ratatui::{
     DefaultTerminal,
@@ -71,6 +71,8 @@ impl Modal {
 
 pub struct Delete {
     pub thread: Thread,
+    /// Its folder was made for it, and goes too.
+    pub owns_folder: bool,
     pub losses: Vec<String>,
     /// Where "delete" has to be typed when something would be lost.
     pub input: TextArea<'static>,
@@ -245,6 +247,8 @@ pub struct App {
     cfg: Config,
     screen: Screen,
     pub projects: Vec<Project>,
+    /// The built-in project that holds the threads without one. It is always last in `projects`.
+    scratch: i64,
     pub threads: Vec<Thread>,
     pub selected: Option<Sel>,
     /// List snoozed and settled threads too.
@@ -266,11 +270,15 @@ pub struct App {
 impl App {
     pub fn new(db: Db, cfg: Config, screen: Screen) -> Result<Self> {
         let selected = db.selected()?.map(Sel::Thread);
+        let dir = config::scratch_dir();
+        std::fs::create_dir_all(&dir)?;
+        let scratch = db.add_project("No project", &dir.canonicalize()?.to_string_lossy())?;
         let mut app = Self {
             db,
             cfg,
             screen,
             projects: Vec::new(),
+            scratch,
             threads: Vec::new(),
             selected,
             show_all: false,
@@ -403,6 +411,7 @@ impl App {
         let before = self.rows();
         let at = before.iter().position(|r| self.is_selected(*r));
         self.projects = self.db.projects()?;
+        self.projects.sort_by_key(|p| p.id == self.scratch);
         self.threads = self.db.threads()?;
         let now = db::now();
         self.threads
@@ -453,6 +462,11 @@ impl App {
         }
     }
 
+    /// Nothing was added yet.
+    pub fn is_empty(&self) -> bool {
+        self.threads.is_empty() && self.projects.iter().all(|p| p.id == self.scratch)
+    }
+
     pub fn rows(&self) -> Vec<Row> {
         let searching = self
             .filter
@@ -467,7 +481,7 @@ impl App {
                     .filter(|(_, t)| t.project_id == p.id && self.is_visible(t))
                     .map(|(i, _)| Row::Thread(i)),
             );
-            if rows.len() > before || !searching {
+            if rows.len() > before || !(searching || p.id == self.scratch) {
                 rows.insert(before, Row::Project(i));
             }
         }
@@ -635,7 +649,8 @@ impl App {
                 self.filter = None;
                 self.refresh()?;
             }
-            KeyCode::Char('n') => self.new_thread()?,
+            KeyCode::Char('n') => self.new_thread(self.current_project())?,
+            KeyCode::Char('N') => self.new_thread(self.projects.len() - 1)?,
             KeyCode::Char('i') => self.import()?,
             KeyCode::Char('a') => {
                 let here = std::env::current_dir()?.to_string_lossy().into_owned();
@@ -681,7 +696,7 @@ impl App {
             KeyCode::Char('l') => {
                 let t = self.thread()?;
                 let dir = git::toplevel(&t.cwd)
-                    .ok_or_else(|| eyre!("{} is not in a git repository", t.cwd))?;
+                    .ok_or_else(|| eyre!("not in a git repository: {}", t.cwd))?;
                 self.screen.popup(&dir, &["lazygit"])?;
             }
             KeyCode::Char('?') => self.open(Modal::Help)?,
@@ -694,7 +709,7 @@ impl App {
 
     fn enter(&mut self) -> Result<()> {
         if let Some(Sel::Project(_)) = self.selected {
-            return self.new_thread();
+            return self.new_thread(self.current_project());
         }
         let t = self.thread()?;
         if t.pane_id.is_none() {
@@ -854,20 +869,16 @@ impl App {
     }
 
     /// The selected project or the selected thread's, by index.
-    fn current_project(&self) -> Result<usize> {
-        if self.projects.is_empty() {
-            bail!("add a project first, with a");
-        }
+    fn current_project(&self) -> usize {
         let project_id = match &self.selected {
             Some(Sel::Project(id)) => Some(*id),
             _ => self.selected_thread().map(|t| t.project_id),
         };
         let index = self.projects.iter().position(|p| Some(p.id) == project_id);
-        Ok(index.unwrap_or(0))
+        index.unwrap_or(0)
     }
 
-    fn new_thread(&mut self) -> Result<()> {
-        let index = self.current_project()?;
+    fn new_thread(&mut self, project: usize) -> Result<()> {
         let mut form = Form {
             field: Field::Prompt,
             project: 0,
@@ -878,7 +889,7 @@ impl App {
             base: input(""),
             error: None,
         };
-        form.set_project(index, &self.projects);
+        form.set_project(project, &self.projects);
         self.open(Modal::NewThread(Box::new(form)))
     }
 
@@ -948,6 +959,12 @@ impl App {
             git::check_worktree(&top, &name, &from)?;
             cwd = git::worktree_path(&top, &name);
             (branch, base) = (Some(name), Some(from));
+        } else if project.id == self.scratch {
+            let name = title.as_deref().and_then(slug);
+            let name = name.as_deref().unwrap_or("thread");
+            let id = &uuid::Uuid::new_v4().to_string()[..4];
+            cwd = format!("{}/{name}-{id}", project.path);
+            std::fs::create_dir(&cwd).wrap_err_with(|| format!("creating {cwd}"))?;
         }
         let id = self.db.add_thread(&NewThread {
             project_id: project.id,
@@ -975,7 +992,10 @@ impl App {
     // Importing
 
     fn import(&mut self) -> Result<()> {
-        let project = self.projects[self.current_project()?].clone();
+        let project = self.projects[self.current_project()].clone();
+        if project.id == self.scratch && self.selected_thread().is_none() {
+            bail!("add a project first, with a");
+        }
         let (id, path, done) = (project.id, project.path.clone(), self.jobs.0.clone());
         self.open(Modal::Import(Box::new(Import {
             project,
@@ -1047,8 +1067,19 @@ impl App {
             losses = git::losses(&thread.cwd, branch)
                 .unwrap_or_else(|e| vec![format!("unknown: could not check the worktree ({e})")]);
         }
+        // An imported session can be in another thread's folder, or below it.
+        let scratch = self.projects.iter().find(|p| p.id == self.scratch);
+        let mut others = self.threads.iter().filter(|t| t.id != thread.id);
+        let owns_folder = thread.project_id == self.scratch
+            && Path::new(&thread.cwd).parent() == scratch.map(|p| Path::new(&p.path))
+            && !others.any(|t| Path::new(&t.cwd).starts_with(&thread.cwd));
+        if owns_folder && Path::new(&thread.cwd).exists() {
+            losses = entries(&thread.cwd)
+                .unwrap_or_else(|e| vec![format!("unknown: could not check the folder ({e})")]);
+        }
         self.open(Modal::Delete(Box::new(Delete {
             thread,
+            owns_folder,
             losses,
             input: input(""),
         })))
@@ -1072,7 +1103,7 @@ impl App {
             }
             return Ok(());
         }
-        let t = d.thread.clone();
+        let (t, owns_folder) = (d.thread.clone(), d.owns_folder);
         self.close_modal()?;
         let project = self.db.project_of(&t.id)?;
         self.stop(&t)?;
@@ -1080,7 +1111,11 @@ impl App {
         let done = self.jobs.0.clone();
         // Removing a big worktree takes a while.
         std::thread::spawn(move || {
-            let result = delete_files(&t, &project);
+            let result = if owns_folder {
+                delete_folder(&t.cwd)
+            } else {
+                delete_files(&t, &project)
+            };
             let thread = t.id;
             let _ = done.send(Job::Deleted { thread, result });
         });
@@ -1092,7 +1127,7 @@ impl App {
     fn open_diff(&mut self) -> Result<()> {
         let thread = self.thread()?;
         if git::toplevel(&thread.cwd).is_none() {
-            bail!("{} is not in a git repository", thread.cwd);
+            bail!("not in a git repository: {}", thread.cwd);
         }
         let turns = self.db.turns(&thread.id)?;
         let mut others = self.threads.iter().filter(|t| t.id != thread.id);
@@ -1311,6 +1346,32 @@ fn delete_files(t: &Thread, project: &Project) -> Result<()> {
         git::remove_worktree(&top, &t.cwd, branch)?;
     }
     git::forget(&top, &t.id);
+    Ok(())
+}
+
+/// What is in a folder; `/` marks the folders in it.
+fn entries(dir: &str) -> Result<Vec<String>> {
+    let mut names = Vec::new();
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let end = if entry.file_type()?.is_dir() { "/" } else { "" };
+        names.push(format!("{}{end}", entry.file_name().to_string_lossy()));
+    }
+    names.sort();
+    Ok(names)
+}
+
+fn delete_folder(dir: &str) -> Result<()> {
+    // The agent was just told to quit and may still write a last file.
+    let mut tries = 0;
+    while Path::new(dir).exists() {
+        match std::fs::remove_dir_all(dir) {
+            Err(e) if tries == 4 => return Err(e).wrap_err_with(|| format!("deleting {dir}")),
+            Err(_) => std::thread::sleep(Duration::from_millis(300)),
+            Ok(()) => {}
+        }
+        tries += 1;
+    }
     Ok(())
 }
 

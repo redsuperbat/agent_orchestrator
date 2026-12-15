@@ -11,7 +11,7 @@ nix profile install  # or add this flake as an input and use packages.${system}.
 
 It needs `tmux`, `git` and `claude` on your `PATH`. `lazygit` and `direnv` are used when you have them.
 
-Run `ao` inside tmux. Press `a` to add a project, then `n` to start a thread.
+Run `ao` inside tmux. Press `a` to add a project, then `n` to start a thread. For something that belongs to no project, press `N`.
 
 ## Keys
 
@@ -21,6 +21,7 @@ Run `ao` inside tmux. Press `a` to add a project, then `n` to start a thread.
 | `enter` | Go to the agent; resumes it when stopped |
 | `tab` | Next thread that needs you |
 | `n` | New thread, optionally in a new worktree |
+| `N` | New thread without a project |
 | `i` | Import a Claude Code session as a thread |
 | `a` | Add a project |
 | `d` | Review changes |
@@ -31,10 +32,14 @@ Run `ao` inside tmux. Press `a` to add a project, then `n` to start a thread.
 | `z` | Snooze; again to wake. It also wakes when it needs you |
 | `v` | List snoozed and settled threads too |
 | `/` | Search titles, branches, projects and prompts |
-| `D` | Delete the thread with its worktree, or an empty project |
+| `D` | Delete the thread with its worktree or scratch folder, or an empty project |
 | `q` | Quit; agents keep running |
 
 To get back from the agent to the sidebar, use your tmux keys for moving between panes.
+
+### Threads without a project
+
+Each one gets an empty folder of its own, in `~/.local/share/agent_orchestrator/scratch/`. They are listed last, under "No project". The folder isn't a git repository, so there are no worktrees or diffs unless the agent runs `git init` in it. Deleting the thread deletes the folder; if there is anything in it, you are shown what and have to type `delete`.
 
 ### Importing
 

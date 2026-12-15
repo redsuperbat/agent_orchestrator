@@ -88,6 +88,11 @@ pub fn data_dir() -> PathBuf {
     dir("XDG_DATA_HOME", ".local/share")
 }
 
+/// Holds a folder for each thread without a project.
+pub fn scratch_dir() -> PathBuf {
+    data_dir().join("scratch")
+}
+
 /// Where Claude Code keeps its own files.
 pub fn claude_dir() -> PathBuf {
     std::env::var_os("CLAUDE_CONFIG_DIR")

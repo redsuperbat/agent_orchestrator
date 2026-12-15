@@ -1,5 +1,6 @@
 //! Git, through its command line.
 
+use crate::config;
 use color_eyre::{
     Result,
     eyre::{bail, eyre},
@@ -21,6 +22,8 @@ fn git(dir: &str) -> Command {
     c.args(["-C", dir, "-c", "core.hooksPath=/dev/null"])
         .args(["-c", "core.fsmonitor=false", "-c", "core.quotePath=false"])
         .env("GIT_OPTIONAL_LOCKS", "0")
+        // A home folder kept in git isn't the repository of the threads without a project.
+        .env("GIT_CEILING_DIRECTORIES", config::data_dir())
         .stdin(Stdio::null());
     c
 }
