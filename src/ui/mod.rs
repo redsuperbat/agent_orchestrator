@@ -21,6 +21,7 @@ const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "�
 
 const KEYS: &[(&str, &str)] = &[
     ("j k", "select a thread and show it"),
+    ("click", "select a thread and show it; the wheel scrolls"),
     ("enter", "go to the agent; resumes it when stopped"),
     ("tab", "next thread that needs you"),
     ("n", "new thread"),
@@ -78,7 +79,8 @@ fn hint<'a>(app: &'a App, keys: &'a str) -> Line<'a> {
     }
 }
 
-fn draw_list(f: &mut Frame, app: &App, area: Rect) {
+fn draw_list(f: &mut Frame, app: &mut App, area: Rect) {
+    app.lines.clear();
     let rows = app.rows();
     if app.is_empty() {
         let text = vec![
@@ -92,6 +94,8 @@ fn draw_list(f: &mut Frame, app: &App, area: Rect) {
     let now = db::now();
     let width = area.width as usize;
     let mut lines: Vec<Line> = Vec::new();
+    // What a click on each line selects.
+    let mut targets = Vec::new();
     let mut selected = 0;
     let mut above = None;
     for r in &rows {
@@ -116,7 +120,9 @@ fn draw_list(f: &mut Frame, app: &App, area: Rect) {
         } else {
             Style::new()
         };
+        targets.resize(lines.len(), None);
         lines.extend(row.into_iter().map(|line| line.style(style)));
+        targets.resize(lines.len(), Some(app.sel(*r)));
     }
     let hidden = |l| app.threads.iter().filter(|t| t.lifecycle == l).count();
     let (snoozed, settled) = (hidden(Lifecycle::Snoozed), hidden(Lifecycle::Settled));
@@ -131,12 +137,18 @@ fn draw_list(f: &mut Frame, app: &App, area: Rect) {
             lines.push(Line::from(format!(" {archived} archived · v")).fg(DIM));
         }
     }
-    // Keep the selected line on screen, with a little below it.
     let height = area.height as usize;
-    let top = (selected + 4)
-        .min(lines.len())
-        .saturating_sub(height)
-        .min(selected);
+    let mut top = app.top.min(lines.len().saturating_sub(height));
+    if !app.scrolled {
+        // Keep the selected line on screen, with its heading and a little below it.
+        let lowest = (selected + 4).min(lines.len()).saturating_sub(height);
+        top = top
+            .min(selected.saturating_sub(2))
+            .max(lowest)
+            .min(selected);
+    }
+    app.top = top;
+    app.lines = targets.into_iter().skip(top).take(height).collect();
     let visible: Vec<Line> = lines.into_iter().skip(top).take(height).collect();
     for (i, line) in visible.into_iter().enumerate() {
         // Rendering line by line paints the selection across the full width.

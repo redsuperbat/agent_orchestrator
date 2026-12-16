@@ -19,8 +19,9 @@ use ratatui::{
     DefaultTerminal,
     crossterm::{
         event::{
-            self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEvent,
-            KeyModifiers,
+            self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste,
+            EnableMouseCapture, Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent,
+            MouseEventKind,
         },
         execute,
     },
@@ -37,6 +38,8 @@ use std::{
 const TICK: Duration = Duration::from_millis(100);
 const POLL_INTERVAL: Duration = Duration::from_secs(1);
 const NOTICE_TIME: Duration = Duration::from_secs(6);
+/// Lines the list moves for each step of the mouse wheel.
+const WHEEL: usize = 2;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Sel {
@@ -277,6 +280,12 @@ pub struct App {
     pub show_all: bool,
     /// What is searched for, and the threads whose prompts match.
     pub filter: Option<(String, HashSet<String>)>,
+    /// The list's first line on screen, as of the last draw.
+    pub top: usize,
+    /// The wheel moved the list, so the selected line may be off screen.
+    pub scrolled: bool,
+    /// What is on each line of the screen, as of the last draw.
+    pub lines: Vec<Option<Sel>>,
     pub modal: Option<Modal>,
     pub notice: Option<Notice>,
     pub comments: HashMap<String, Vec<Comment>>,
@@ -306,6 +315,9 @@ impl App {
             selected,
             show_all: false,
             filter: None,
+            top: 0,
+            scrolled: false,
+            lines: Vec::new(),
             modal: None,
             notice: None,
             comments: HashMap::new(),
@@ -322,9 +334,13 @@ impl App {
     }
 
     pub fn run(&mut self, terminal: &mut DefaultTerminal) -> Result<()> {
-        execute!(std::io::stdout(), EnableBracketedPaste)?;
+        execute!(std::io::stdout(), EnableBracketedPaste, EnableMouseCapture)?;
         let result = self.main_loop(terminal);
-        execute!(std::io::stdout(), DisableBracketedPaste)?;
+        execute!(
+            std::io::stdout(),
+            DisableMouseCapture,
+            DisableBracketedPaste
+        )?;
         result
     }
 
@@ -520,7 +536,7 @@ impl App {
         }
     }
 
-    fn sel(&self, row: Row) -> Sel {
+    pub fn sel(&self, row: Row) -> Sel {
         match row {
             Row::Thread(i) => Sel::Thread(self.threads[i].id.clone()),
             Row::Project(i) => Sel::Project(self.projects[i].id),
@@ -546,6 +562,7 @@ impl App {
 
     fn select(&mut self, sel: Sel) -> Result<()> {
         self.selected = Some(sel);
+        self.scrolled = false;
         self.show()
     }
 
@@ -578,7 +595,7 @@ impl App {
         }
     }
 
-    // Keys
+    // Keys and the mouse
 
     fn handle(&mut self, event: Event) -> Result<()> {
         match event {
@@ -593,10 +610,40 @@ impl App {
                 }
                 Ok(())
             }
+            Event::Mouse(mouse) => self.handle_mouse(mouse),
             event => match event.as_key_press_event() {
                 Some(key) => self.handle_key(key),
                 None => Ok(()),
             },
+        }
+    }
+
+    fn handle_mouse(&mut self, mouse: MouseEvent) -> Result<()> {
+        match (&self.modal, mouse.kind) {
+            (None | Some(Modal::Search(_)), MouseEventKind::Down(MouseButton::Left)) => {
+                match self.lines.get(mouse.row as usize).cloned().flatten() {
+                    Some(sel) => self.select(sel),
+                    None => Ok(()),
+                }
+            }
+            (None | Some(Modal::Search(_)), MouseEventKind::ScrollDown) => {
+                self.top += WHEEL;
+                self.scrolled = true;
+                Ok(())
+            }
+            (None | Some(Modal::Search(_)), MouseEventKind::ScrollUp) => {
+                self.top = self.top.saturating_sub(WHEEL);
+                self.scrolled = true;
+                Ok(())
+            }
+            // Terminals turn the wheel into these keys for programs that don't take the mouse.
+            (Some(Modal::Diff(_) | Modal::Import(_)), MouseEventKind::ScrollDown) => {
+                self.handle_key(KeyCode::Down.into())
+            }
+            (Some(Modal::Diff(_) | Modal::Import(_)), MouseEventKind::ScrollUp) => {
+                self.handle_key(KeyCode::Up.into())
+            }
+            _ => Ok(()),
         }
     }
 
@@ -629,6 +676,7 @@ impl App {
     }
 
     fn handle_key(&mut self, key: KeyEvent) -> Result<()> {
+        self.scrolled = false;
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         if ctrl && key.code == KeyCode::Char('c') {
             if self.modal.is_some() {

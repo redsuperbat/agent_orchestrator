@@ -134,6 +134,20 @@ impl Tmux {
         self.run(&args);
     }
 
+    /// Send a mouse event to the sidebar, on the line with this text.
+    #[track_caller]
+    fn mouse(&self, button: u8, text: &str) {
+        self.sees(text);
+        let screen = self.run(&["capture-pane", "-p", "-t", "main:0.0"]);
+        let row = screen.lines().position(|l| l.contains(text)).unwrap() + 1;
+        self.type_text(&format!("\x1b[<{button};5;{row}M"));
+    }
+
+    #[track_caller]
+    fn click(&self, text: &str) {
+        self.mouse(0, text);
+    }
+
     fn type_text(&self, text: &str) {
         self.keys(&["-l", text]);
     }
@@ -803,6 +817,82 @@ fn projects_without_threads_come_last() {
     t.keys(&["Tab", "Right"]);
     t.misses("Work in");
     t.keys(&["Escape"]);
+}
+
+// The mouse
+
+#[test]
+fn a_click_selects_a_thread_or_a_project() {
+    let t = Tmux::start();
+    let mouse = || t.run(&["display", "-p", "-t", "main:0.0", "#{mouse_any_flag}"]);
+    assert_eq!(mouse(), "1");
+    t.thread("alpha");
+    t.thread("beta");
+    t.click("✓ alpha");
+    t.agent_says("did alpha");
+    t.click("✓ beta");
+    t.agent_says("did beta");
+
+    t.keys(&["E"]);
+    t.sees("name: beta");
+    // The mouse can't change what is being renamed.
+    t.click("✓ alpha");
+    t.type_text("2");
+    t.keys(&["Enter"]);
+    t.sees("✓ beta2");
+    t.agent_says("did beta");
+
+    // A heading does nothing, and the project below it can be selected.
+    std::fs::create_dir(t.path("empty")).unwrap();
+    t.keys(&["a"]);
+    t.sees("Add a project");
+    t.keys(&["C-u"]);
+    t.type_text(&t.path("empty"));
+    t.keys(&["Enter"]);
+    t.sees("Projects without");
+    t.click("✓ alpha");
+    t.agent_says("did alpha");
+    t.click("Projects without");
+    t.click(" empty");
+    t.wait("no agent", |_, right| !right.contains("did alpha"));
+
+    t.keys(&["q"]);
+    t.wait("sidebar gone", |_, _| t.panes() == 1);
+    assert_eq!(mouse(), "0");
+}
+
+#[test]
+fn the_wheel_scrolls_the_list() {
+    let t = Tmux::start();
+    for prompt in ["alpha", "beta", "gamma", "delta"] {
+        t.thread(prompt);
+    }
+    t.run(&["resize-window", "-t", "main:0", "-x", "120", "-y", "8"]);
+    t.misses("✓ alpha");
+    t.sees("✓ delta");
+    // Further than the list goes.
+    for _ in 0..5 {
+        t.mouse(65, "? keys");
+    }
+    t.wait("the end", |left, _| {
+        left.contains("✓ alpha") && !left.contains("✓ delta")
+    });
+    // The selection stays.
+    t.agent_says("did delta");
+    t.mouse(64, "? keys");
+    t.sees("✓ beta");
+    t.click("✓ beta");
+    t.agent_says("did beta");
+
+    // A key brings the selected thread back on screen.
+    t.keys(&["g"]);
+    t.sees("✓ delta");
+    for _ in 0..5 {
+        t.mouse(65, "? keys");
+    }
+    t.misses("✓ delta");
+    t.keys(&["k"]);
+    t.sees("✓ delta");
 }
 
 // Threads started with `ao new`

@@ -18,6 +18,7 @@ Run `ao` inside tmux. Press `a` to add a project, then `n` to start a thread. Fo
 | Key | Action |
 | --- | --- |
 | `j` / `k`, `g` / `G` | Select a thread and show it |
+| click, wheel | Select a thread and show it, scroll the list |
 | `enter` | Go to the agent; resumes it when stopped |
 | `tab` | Next thread that needs you |
 | `n` | New thread, optionally in a new worktree |
@@ -37,6 +38,8 @@ Run `ao` inside tmux. Press `a` to add a project, then `n` to start a thread. Fo
 | `/` | Search titles, branches, projects and prompts |
 | `D` | Archive the thread; on an archived one, delete it for good. Also removes an empty project |
 | `q` | Quit; agents and terminals keep running |
+
+With `set -g mouse on` in your tmux config, the mouse works in the sidebar from any pane. Without it, only while the sidebar is focused.
 
 To get back from the agent to the sidebar, use your tmux keys for moving between panes. Or run `ao` in any other pane: there is only one sidebar, and a second `ao` takes you to it.
 
