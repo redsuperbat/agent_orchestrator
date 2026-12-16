@@ -70,6 +70,9 @@ pub fn args(t: &Thread, ao: &Path) -> Vec<String> {
         "--append-system-prompt".into(),
         about(t),
     ]);
+    if t.chrome {
+        args.push("--chrome".into());
+    }
     if let Some(prompt) = &t.initial_prompt {
         args.extend(["--".into(), prompt.clone()]);
     }

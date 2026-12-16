@@ -31,6 +31,9 @@ pub struct Args {
     /// What the new branch starts from [default: what the project's folder has checked out].
     #[arg(long, requires = "worktree")]
     base: Option<String>,
+    /// Turn on Claude in Chrome, so the agent can use the browser.
+    #[arg(long)]
+    chrome: bool,
 }
 
 pub fn run(args: &Args) -> Result<()> {
@@ -56,6 +59,7 @@ pub fn run(args: &Args) -> Result<()> {
             scratch: project.id == scratch,
             // An agent that has to ask can't start one that doesn't.
             mode: caller.map_or(cfg.mode, |t| t.mode),
+            chrome: args.chrome,
             prompt,
             worktree: args.worktree.then_some(Worktree {
                 branch: args.branch.as_deref(),
@@ -120,6 +124,8 @@ pub struct New<'a> {
     /// The project is the built-in one, where each thread gets a folder.
     pub scratch: bool,
     pub mode: Mode,
+    /// Turn on Claude in Chrome. Otherwise Claude's own settings decide.
+    pub chrome: bool,
     pub prompt: &'a str,
     pub worktree: Option<Worktree<'a>>,
 }
@@ -158,6 +164,7 @@ pub fn create(db: &Db, new: &New) -> Result<Thread> {
             .or(branch.as_deref())
             .unwrap_or("new thread"),
         mode: new.mode,
+        chrome: new.chrome,
         cwd: &cwd,
         branch: branch.as_deref(),
         base_ref: base,

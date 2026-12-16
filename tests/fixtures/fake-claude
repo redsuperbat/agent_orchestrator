@@ -7,6 +7,7 @@ for arg in "$@"; do
     --print) print=1 ;;
     --fork-session) fork=1 ;;
     --no-session-persistence) unsaved=1 ;;
+    --chrome) chrome=on ;;
     esac
     case $last in
     --session-id) session=$arg source=startup ;;
@@ -90,6 +91,7 @@ turn() {
 event SessionStart
 echo "fake $source"
 echo "mode $mode"
+echo "chrome ${chrome:-unset}"
 echo "session $session"
 [ -n "$first" ] && turn "$first"
 while printf '> ' && read -r line; do

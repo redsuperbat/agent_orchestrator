@@ -683,6 +683,29 @@ fn a_thread_can_start_in_another_mode() {
 }
 
 #[test]
+fn a_thread_can_use_chrome() {
+    let t = Tmux::start();
+    t.thread("alpha");
+    t.agent_says("chrome unset");
+    t.keys(&["n"]);
+    t.sees("as in Claude's settings");
+    t.type_text("beta");
+    // The last field.
+    t.keys(&["BTab", "Right"]);
+    t.sees("on: can use your browser");
+    t.keys(&["Enter"]);
+    t.agent_says("chrome on");
+    t.sees("✓ beta");
+    // It keeps it when resumed.
+    t.tell("/exit");
+    t.sees("○ beta");
+    t.keys(&["Enter"]);
+    t.wait("resume with chrome", |_, right| {
+        right.contains("fake resume") && right.contains("chrome on")
+    });
+}
+
+#[test]
 fn an_archived_thread_can_be_brought_back() {
     let t = Tmux::start();
     t.thread("alpha");
@@ -933,6 +956,17 @@ fn an_agent_starts_a_thread_in_a_worktree() {
     t.tell("run ao new --worktree --branch side gamma");
     t.agent_says("branch side already exists");
     t.misses("gamma");
+}
+
+#[test]
+fn an_agent_starts_a_thread_with_chrome() {
+    let t = Tmux::start();
+    t.thread("alpha");
+    t.tell("run ao new --chrome beta");
+    t.sees("✓ beta");
+    t.keys(&["g"]);
+    t.agent_says("did beta");
+    t.agent_says("chrome on");
 }
 
 #[test]

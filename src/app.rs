@@ -99,6 +99,7 @@ pub enum Field {
     Place,
     Branch,
     Base,
+    Chrome,
 }
 
 pub struct Form {
@@ -107,6 +108,7 @@ pub struct Form {
     pub mode: Mode,
     /// None when the project isn't a git repository.
     pub worktree: Option<bool>,
+    pub chrome: bool,
     pub prompt: TextArea<'static>,
     pub branch: TextArea<'static>,
     pub base: TextArea<'static>,
@@ -122,6 +124,7 @@ impl Form {
                 fields.extend([Field::Branch, Field::Base]);
             }
         }
+        fields.push(Field::Chrome);
         fields
     }
 
@@ -1013,6 +1016,7 @@ impl App {
             project: 0,
             mode: self.cfg.mode,
             worktree: None,
+            chrome: false,
             prompt: input(""),
             branch: input(""),
             base: input(""),
@@ -1063,6 +1067,7 @@ impl App {
                 form.mode = Mode::ALL[step(at, side, Mode::ALL.len())];
             }
             (_, Field::Place) if side != 0 => form.worktree = form.worktree.map(|w| !w),
+            (_, Field::Chrome) if side != 0 => form.chrome = !form.chrome,
             _ => {}
         }
         Ok(())
@@ -1081,6 +1086,7 @@ impl App {
                 project,
                 scratch: project.id == self.scratch,
                 mode: form.mode,
+                chrome: form.chrome,
                 prompt: form.prompt.lines().join("\n").trim(),
                 worktree: (form.worktree == Some(true)).then_some(Worktree {
                     branch: Some(branch.as_str()).filter(|b| !b.is_empty()),

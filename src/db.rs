@@ -111,6 +111,8 @@ pub struct Thread {
     /// The user named it, so it isn't named automatically.
     pub title_custom: bool,
     pub mode: Mode,
+    /// Claude in Chrome is turned on for it.
+    pub chrome: bool,
     /// The last Claude session that got a prompt; only those can be resumed.
     pub session_id: Option<String>,
     pub pane_id: Option<String>,
@@ -202,6 +204,7 @@ pub struct NewThread<'a> {
     pub project_id: i64,
     pub title: &'a str,
     pub mode: Mode,
+    pub chrome: bool,
     pub cwd: &'a str,
     pub branch: Option<&'a str>,
     pub base_ref: Option<&'a str>,
@@ -261,10 +264,12 @@ ALTER TABLE threads ADD COLUMN named_at INTEGER NOT NULL DEFAULT 0;
 UPDATE threads SET named_at = unixepoch();
 ";
 
-/// One entry per schema version; append, never edit.
-const MIGRATIONS: &[&str] = &[SCHEMA, NAMED_AT];
+const CHROME: &str = "ALTER TABLE threads ADD COLUMN chrome INTEGER NOT NULL DEFAULT 0;";
 
-const THREAD_COLUMNS: &str = "id, project_id, title, title_custom, mode, session_id, pane_id, cwd, \
+/// One entry per schema version; append, never edit.
+const MIGRATIONS: &[&str] = &[SCHEMA, NAMED_AT, CHROME];
+
+const THREAD_COLUMNS: &str = "id, project_id, title, title_custom, mode, chrome, session_id, pane_id, cwd, \
     branch, base_ref, owns_worktree, needs_setup, initial_prompt, status, status_at, unread, \
     lifecycle, snooze_until, updated_at";
 
@@ -275,6 +280,7 @@ fn thread(row: &Row) -> rusqlite::Result<Thread> {
         title: row.get("title")?,
         title_custom: row.get("title_custom")?,
         mode: row.get("mode")?,
+        chrome: row.get("chrome")?,
         session_id: row.get("session_id")?,
         pane_id: row.get("pane_id")?,
         cwd: row.get("cwd")?,
@@ -419,8 +425,8 @@ impl Db {
         let now = now();
         self.0.execute(
             "INSERT INTO threads (id, project_id, title, mode, cwd, branch, base_ref, owns_worktree, \
-             needs_setup, initial_prompt, status, status_at, created_at, updated_at) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8, ?9, 'stopped', ?10, ?10, ?10)",
+             needs_setup, initial_prompt, status, status_at, created_at, updated_at, chrome) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8, ?9, 'stopped', ?10, ?10, ?10, ?11)",
             params![
                 id,
                 t.project_id,
@@ -431,7 +437,8 @@ impl Db {
                 t.base_ref,
                 t.owns_worktree,
                 t.prompt,
-                now
+                now,
+                t.chrome
             ],
         )?;
         Ok(id)

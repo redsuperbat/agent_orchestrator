@@ -21,7 +21,7 @@ Run `ao` inside tmux. Press `a` to add a project, then `n` to start a thread. Fo
 | click, wheel | Select a thread and show it, scroll the list |
 | `enter` | Go to the agent; resumes it when stopped |
 | `tab` | Next thread that needs you |
-| `n` | New thread, optionally in a new worktree |
+| `n` | New thread, optionally in a new worktree or with Claude in Chrome |
 | `N` | New thread without a project |
 | `i` | Import a Claude Code session as a thread |
 | `a` | Add a project |
@@ -105,9 +105,12 @@ Ask an agent for a new thread and it runs `ao new`; every agent is told about th
 ao new "Fix the flaky login test"
 ao new --worktree "Try the other parser"           # --branch and --base to choose those
 ao new --project app "Update the API client"       # a name or a folder
+ao new --chrome "Check the signup page"            # with Claude in Chrome
 ```
 
 It starts in the project of the thread that ran it, or else of the folder you are in, and in that thread's permission mode, or else the configured one. The new agent sees only its prompt, not the conversation it came from.
+
+A thread started with Claude in Chrome keeps it when it is resumed. Without `--chrome`, Claude's own settings decide, also for threads started by one that has it.
 
 ### Importing
 

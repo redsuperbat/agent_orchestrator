@@ -316,6 +316,7 @@ fn draw_form(f: &mut Frame, area: Rect, app: &App, form: &Form) {
             Field::Place => "Work in",
             Field::Branch => "Branch",
             Field::Base => "From",
+            Field::Chrome => "Chrome",
         };
         let height = if field == Field::Prompt {
             prompt_height
@@ -366,6 +367,14 @@ fn draw_form(f: &mut Frame, area: Rect, app: &App, form: &Form) {
                     "the project's folder"
                 };
                 f.render_widget(choice(place.into()), right);
+            }
+            Field::Chrome => {
+                let chrome = if form.chrome {
+                    "on: can use your browser"
+                } else {
+                    "as in Claude's settings"
+                };
+                f.render_widget(choice(chrome.into()), right);
             }
         }
         y += height + u16::from(field == Field::Prompt);
