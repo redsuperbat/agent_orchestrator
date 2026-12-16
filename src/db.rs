@@ -150,6 +150,11 @@ const NAME_AFTER_SECS: i64 = 20;
 const STARTING_SECS: i64 = 10;
 
 impl Thread {
+    /// Enough of the ID to tell threads apart. The commands take it.
+    pub fn short_id(&self) -> &str {
+        &self.id[..8]
+    }
+
     pub fn needs_you(&self, now: i64) -> bool {
         match self.status {
             Status::Waiting => true,

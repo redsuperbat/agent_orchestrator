@@ -81,9 +81,25 @@ A worktree that ao made is removed meanwhile, unless another thread works in it.
 
 `D` on an archived thread deletes it for good, with its worktree and branch or its scratch folder. If that would lose work that exists nowhere else, you are shown what and have to type `delete`.
 
+You can archive a thread from a shell too, inside the same tmux server. This doesn't ask first:
+
+```sh
+ao thread archive "Fix the flaky login test"  # its name or ID
+ao thread archive                             # the thread you are in, from its agent or terminal
+```
+
+When a worktree can't be saved, it says why and leaves the thread as it was.
+
+### Listing threads in a shell
+
+```sh
+ao thread list        # the open threads: ID, status, project and name
+ao thread list --all  # snoozed, settled and archived ones too
+```
+
 ### Threads started by agents
 
-Ask an agent for a new thread and it runs `ao new`; every agent is told about this command when its session starts. The new thread works in the background, and the one you are looking at stays selected. You can run it in your own shell too, inside the same tmux server:
+Ask an agent for a new thread and it runs `ao new`; every agent is told about this command, and its own thread's ID, when its session starts. The new thread works in the background, and the one you are looking at stays selected. You can run it in your own shell too, inside the same tmux server:
 
 ```sh
 ao new "Fix the flaky login test"

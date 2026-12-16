@@ -1,4 +1,5 @@
 mod app;
+mod archive;
 mod card;
 mod claude;
 mod config;
@@ -6,6 +7,7 @@ mod db;
 mod diff;
 mod git;
 mod hook;
+mod list;
 mod new;
 mod run;
 mod session;
@@ -28,6 +30,9 @@ struct Cli {
 #[derive(Subcommand)]
 enum Command {
     New(new::Args),
+    /// Manage threads.
+    #[command(subcommand)]
+    Thread(ThreadCommand),
     /// Report an event from Claude (run by its hooks).
     #[command(hide = true)]
     Hook,
@@ -41,6 +46,12 @@ enum Command {
     Card,
 }
 
+#[derive(Subcommand)]
+enum ThreadCommand {
+    Archive(archive::Args),
+    List(list::Args),
+}
+
 fn main() -> Result<()> {
     match Cli::parse().command {
         Some(Command::Hook) => {
@@ -52,6 +63,14 @@ fn main() -> Result<()> {
         Some(Command::New(args)) => {
             plain_errors()?;
             new::run(&args)
+        }
+        Some(Command::Thread(ThreadCommand::Archive(args))) => {
+            plain_errors()?;
+            archive::run(&args)
+        }
+        Some(Command::Thread(ThreadCommand::List(args))) => {
+            plain_errors()?;
+            list::run(&args)
         }
         None => {
             plain_errors()?;

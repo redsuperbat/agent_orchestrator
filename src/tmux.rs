@@ -412,7 +412,7 @@ impl std::fmt::Display for Place {
 }
 
 /// The pane this runs in.
-fn own_pane() -> Result<String> {
+pub fn own_pane() -> Result<String> {
     std::env::var("TMUX_PANE")
         .ok()
         .filter(|_| std::env::var_os("TMUX").is_some())
@@ -476,6 +476,25 @@ pub fn start(thread: &str, name: &str, cwd: &str, size: &str) -> Result<String> 
         "on",
     ])?;
     Ok(pane)
+}
+
+/// The panes with an agent that still runs.
+pub fn agents() -> Result<Vec<String>> {
+    let mut panes = panes()?;
+    panes.retain(|p| p.thread.is_some() && !p.dead);
+    Ok(panes.into_iter().map(|p| p.id).collect())
+}
+
+/// End a thread's agent and terminal from outside the sidebar, which repairs its own layout.
+pub fn end(thread: &str) -> Result<()> {
+    let is_its = |id: &Option<String>| id.as_deref() == Some(thread);
+    for p in panes()? {
+        if is_its(&p.thread) || is_its(&p.terminal) {
+            // Gone already is fine.
+            let _ = tmux(&["kill-pane", "-t", &p.id]);
+        }
+    }
+    Ok(())
 }
 
 /// The agent's environment comes from the tmux server, so a custom home has to be passed on.

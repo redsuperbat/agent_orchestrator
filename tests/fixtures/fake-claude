@@ -12,6 +12,7 @@ for arg in "$@"; do
     --session-id) session=$arg source=startup ;;
     --resume) session=$arg source=resume ;;
     --permission-mode) mode=$arg ;;
+    --append-system-prompt) export about="$arg" ;;
     --settings) hook=$(printf '%s' "$arg" | sed 's/.*"command":"\([^"]*\)".*/\1/') ;;
     --) first=$arg ;;
     esac

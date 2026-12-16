@@ -181,6 +181,12 @@ fn archive_refs(thread: &str) -> String {
     format!("refs/ao/{thread}/archived/")
 }
 
+/// Fails when `archive` would.
+pub fn check_archive(path: &str) -> Result<()> {
+    run(path, &["rev-parse", "--verify", "HEAD^{commit}"])?;
+    everything(path).map(drop)
+}
+
 /// Save what `worktree` takes to bring a worktree back. Fails when something can't be saved.
 pub fn archive(top: &str, path: &str, thread: &str) -> Result<()> {
     let head = run(path, &["rev-parse", "--verify", "HEAD^{commit}"])?;

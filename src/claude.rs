@@ -27,13 +27,18 @@ const EVENTS: [&str; 10] = [
     "SessionEnd",
 ];
 
-/// Claude keeps this as it was when the session started, so it can't hold anything that changes,
-/// such as where ao is.
+/// What the agent is told about ao. Claude keeps this as it was when the session started, so it
+/// can't hold anything that changes, such as where ao is.
 const ABOUT_AO: &str = "This session is a thread in ao, which runs many Claude Code sessions side \
     by side. When the user asks for a new thread, start it with `ao new \"<prompt>\"`. Its agent \
     works on its own and sees nothing of this conversation, so put everything it needs in the \
     prompt. `ao new --help` lists the options, such as a git worktree or another project. Don't \
-    start threads the user didn't ask for.";
+    start threads the user didn't ask for. `ao thread --help` shows how to list and archive threads; \
+    archive one only when the user asks.";
+
+fn about(t: &Thread) -> String {
+    format!("{ABOUT_AO} This thread's ID is {}.", t.short_id())
+}
 
 fn settings(ao: &Path) -> String {
     let command = format!("{} hook", quote(&ao.to_string_lossy()));
@@ -63,7 +68,7 @@ pub fn args(t: &Thread, ao: &Path) -> Vec<String> {
         "--settings".into(),
         settings(ao),
         "--append-system-prompt".into(),
-        ABOUT_AO.into(),
+        about(t),
     ]);
     if let Some(prompt) = &t.initial_prompt {
         args.extend(["--".into(), prompt.clone()]);

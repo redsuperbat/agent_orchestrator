@@ -1,7 +1,7 @@
 //! The sidebar's state, and what its keys do.
 
 use crate::{
-    claude,
+    archive, claude,
     config::{self, Config},
     db::{self, Db, Lifecycle, Mode, Project, Status, Thread, Turn},
     diff::{self, Comment, Source},
@@ -1169,13 +1169,7 @@ impl App {
         if thread.lifecycle == Lifecycle::Archived {
             return self.delete(thread);
         }
-        // An imported session can be in another thread's worktree.
-        let mut others = self.threads.iter().filter(|t| t.id != thread.id);
-        let frees_worktree = thread.owns_worktree
-            && Path::new(&thread.cwd).exists()
-            && !others.any(|t| {
-                t.lifecycle != Lifecycle::Archived && Path::new(&t.cwd).starts_with(&thread.cwd)
-            });
+        let frees_worktree = archive::frees_worktree(&thread, &self.threads);
         self.open(Modal::Archive(Box::new(Archive {
             thread,
             frees_worktree,
@@ -1202,7 +1196,7 @@ impl App {
             self.removing.insert(t.id.clone());
             let done = self.jobs.0.clone();
             std::thread::spawn(move || {
-                let (saved, result) = archive_worktree(&t, &project);
+                let (saved, result) = archive::put_away_worktree(&t, &project);
                 let thread = Box::new(t);
                 let _ = done.send(Job::Archived {
                     thread,
@@ -1494,10 +1488,7 @@ impl App {
             } => {
                 self.removing.remove(&thread.id);
                 if !saved {
-                    self.db.activate(&thread.id)?;
-                    if !thread.needs_setup {
-                        self.db.setup_done(&thread.id)?;
-                    }
+                    archive::undo(&self.db, &thread)?;
                     self.refresh()?;
                 }
                 result
@@ -1524,20 +1515,6 @@ fn check_folder(dir: &str) -> Result<()> {
         bail!("there is no folder {dir}");
     }
     Ok(())
-}
-
-/// Save a thread's worktree in the repository and remove it. Also tells whether it was saved.
-fn archive_worktree(t: &Thread, project: &Project) -> (bool, Result<()>) {
-    let save = || {
-        let top = git::toplevel(&project.path)
-            .ok_or_else(|| eyre!("{} is no longer a git repository", project.path))?;
-        git::archive(&top, &t.cwd, &t.id)?;
-        Ok(top)
-    };
-    match save() {
-        Ok(top) => (true, git::remove_worktree(&top, &t.cwd)),
-        Err(e) => (false, Err(e)),
-    }
 }
 
 fn delete_files(t: &Thread, project: &Project) -> Result<()> {

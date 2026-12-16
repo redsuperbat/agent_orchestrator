@@ -102,6 +102,8 @@ impl Tmux {
         c.args(["-S", &self.path("tmux"), "-f", "/dev/null"])
             .args(args);
         c.env_remove("TMUX").env_remove("TMUX_PANE");
+        // Set when the tests themselves run in a thread.
+        c.env_remove("AO_THREAD_ID");
         // Where direnv keeps its approvals.
         c.env("XDG_DATA_HOME", self.path("data"));
         c
@@ -966,6 +968,187 @@ fn a_shell_starts_a_thread_in_the_folders_project() {
     t.open();
     t.sees("✓ write alpha");
     t.agent_says("fake startup");
+}
+
+// Archiving with `ao thread archive`
+
+#[test]
+fn a_shell_archives_a_thread_by_name() {
+    let t = Tmux::start();
+    t.thread("alpha");
+    t.thread("beta");
+    // Its agent and terminal are on screen, and go.
+    open_terminal(&t);
+    t.run(&["new-window", "-d", "-t", "main:", "-n", "shell"]);
+    let home = format!("AO_HOME={}", t.path("home"));
+    let ao = |args: &str| {
+        let line = format!("clear; {home} {AO} thread archive {args}");
+        t.run(&["send-keys", "-t", "main:shell", &line, "Enter"]);
+    };
+    let says = |text: &str| {
+        t.wait(text, |_, _| {
+            t.run(&["capture-pane", "-p", "-J", "-t", "main:shell"])
+                .contains(text)
+        });
+    };
+    ao("Beta");
+    says("Archived \"beta\"");
+    t.sees("1 archived");
+    t.misses("✓ beta");
+    t.agent_says("did alpha");
+    assert_eq!(t.panes(), 2);
+
+    ao("beta");
+    says("\"beta\" is archived already");
+    ao("gamma");
+    says("there is no thread gamma");
+    ao("");
+    says("this runs in no thread");
+
+    // The conversation goes on where it was.
+    t.keys(&["v", "G", "Enter"]);
+    t.agent_says("fake resume");
+    t.sees("● beta");
+}
+
+#[test]
+fn threads_with_the_same_name_are_archived_by_id() {
+    let t = Tmux::start();
+    t.thread("alpha");
+    t.begin("alpha");
+    t.wait("both", |left, _| left.matches("✓ alpha").count() == 2);
+    t.keys(&["q"]);
+    t.wait("sidebar gone", |_, _| t.panes() == 1);
+    t.keys(&[&format!("clear; {AO} thread archive alpha"), "Enter"]);
+    t.sees("several threads are called alpha");
+    t.sees("/repo");
+    let screen = t.run(&["capture-pane", "-p", "-t", "main:0.0"]);
+    let line = screen.lines().find(|l| l.contains("  alpha  ")).unwrap();
+    let id = line.split_whitespace().next().unwrap();
+    t.keys(&[&format!("clear; {AO} thread archive {id}"), "Enter"]);
+    t.sees("Archived \"alpha\"");
+    t.open();
+    t.sees("1 archived");
+    t.sees("✓ alpha");
+}
+
+#[test]
+fn an_agent_archives_its_own_worktree_thread() {
+    let t = Tmux::start();
+    t.begin_in_worktree("write one");
+    t.agent_says("did write one");
+    t.sees("✓ write one");
+    let worktree = t.path("repo__worktrees/write-one");
+    t.tell("run ao thread archive");
+    t.sees("1 archived");
+    t.wait("worktree gone", |_, _| !Path::new(&worktree).exists());
+    nothing_else_runs(&t);
+
+    t.keys(&["v", "g", "Enter"]);
+    t.agent_says("fake resume");
+    let written = Path::new(&worktree).join("written.txt");
+    assert_eq!(std::fs::read_to_string(written).unwrap(), "write one\n");
+}
+
+#[test]
+fn a_thread_goes_on_when_its_worktree_cannot_be_saved() {
+    let t = Tmux::start();
+    t.begin_in_worktree("alpha");
+    t.agent_says("did alpha");
+    t.sees("✓ alpha");
+    let nested = t.path("repo__worktrees/alpha/nested");
+    t.git(&["init", "-q", &nested]);
+    t.git(&["-C", &nested, "commit", "-qm", "inner", "--allow-empty"]);
+    t.tell("run ao thread archive");
+    t.agent_says("can't save the git repository");
+    t.sees("✓ alpha");
+    t.tell("beta");
+    t.agent_says("did beta");
+}
+
+#[test]
+fn archiving_from_a_shell_needs_tmux() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = Command::new(AO)
+        .args(["thread", "archive", "alpha"])
+        .env("AO_HOME", dir.path())
+        .env_remove("TMUX")
+        .env_remove("TMUX_PANE")
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("start it inside a tmux session"));
+}
+
+// Listing with `ao thread list`
+
+impl Tmux {
+    /// What `ao thread list` prints, run in a window of its own.
+    fn list(&self, args: &str) -> String {
+        let (out, done) = (self.path("list.txt"), self.path("listed"));
+        let home = format!("AO_HOME={}", self.path("home"));
+        let line = format!("{AO} thread list {args} > {out} 2>&1; touch {done}");
+        self.run(&["new-window", "-d", "-t", "main:", "-e", &home, &line]);
+        self.wait("list", |_, _| Path::new(&done).exists());
+        std::fs::remove_file(done).unwrap();
+        std::fs::read_to_string(out).unwrap()
+    }
+}
+
+/// The words on the list's line for this thread, the ID first.
+#[track_caller]
+fn listed(list: &str, thread: &str) -> Vec<String> {
+    let line = list.lines().find(|l| l.ends_with(&format!("  {thread}")));
+    let line = line.unwrap_or_else(|| panic!("no {thread} in\n{list}"));
+    line.split_whitespace().map(String::from).collect()
+}
+
+#[test]
+fn threads_are_listed_with_their_ids() {
+    let t = Tmux::start();
+    assert_eq!(t.list(""), "No threads yet\n");
+    t.thread("alpha");
+    t.thread("beta");
+    let list = t.list("");
+    assert!(in_order(&list, &["ID", "beta", "alpha"]), "{list}");
+    assert_eq!(listed(&list, "alpha")[1..], ["done", "repo", "alpha"]);
+
+    // The ID is what the other commands take.
+    let id = &listed(&list, "alpha")[0];
+    t.tell(&format!("run ao thread archive {id}"));
+    t.agent_says("Archived \"alpha\"");
+    assert!(!t.list("").contains("alpha"));
+    let list = t.list("--all");
+    assert_eq!(listed(&list, "alpha")[..3], [id, "archived", "repo"]);
+    assert_eq!(listed(&list, "beta")[1], "done");
+    t.sees("✓ beta");
+    t.archive("beta");
+    assert!(t.list("").starts_with("No open threads"));
+}
+
+#[test]
+fn an_agent_that_is_gone_is_listed_as_stopped() {
+    let t = Tmux::start();
+    t.begin("wait");
+    t.sees("wait");
+    t.keys(&["q"]);
+    t.wait("sidebar gone", |_, _| t.panes() == 1);
+    t.wait("work", |_, _| listed(&t.list(""), "wait")[1] == "working");
+    t.run(&["kill-session", "-t", "ao-agents"]);
+    assert_eq!(listed(&t.list(""), "wait")[1], "stopped");
+}
+
+#[test]
+fn an_agent_is_told_its_threads_id() {
+    let t = Tmux::start();
+    t.thread("alpha");
+    t.thread("beta");
+    t.tell("run printenv about > about.txt");
+    t.agent_says("did run printenv");
+    let about = std::fs::read_to_string(t.path("repo/about.txt")).unwrap();
+    let list = t.list("");
+    assert!(about.contains(&listed(&list, "beta")[0]), "{about}");
+    assert!(!about.contains(&listed(&list, "alpha")[0]), "{about}");
 }
 
 // Importing
