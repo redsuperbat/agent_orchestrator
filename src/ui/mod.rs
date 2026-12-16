@@ -17,6 +17,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 const SELECTED: Color = Color::Indexed(237);
 const DIM: Color = Color::DarkGray;
+/// Marks a thread with an open terminal.
+const TERMINAL: &str = ">_";
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
 const KEYS: &[(&str, &str)] = &[
@@ -172,7 +174,7 @@ fn heading(app: &App, row: Row, now: i64) -> Option<&'static str> {
     }
 }
 
-/// The thread's name, and below it where it works.
+/// The thread's name, and below it where it works and whether it has a terminal.
 fn thread_lines(app: &App, t: &Thread, now: i64, width: usize) -> Vec<Line<'static>> {
     let (icon, color) = match t.lifecycle {
         _ if app.removing.contains(&t.id) => (spinner(), DIM),
@@ -207,8 +209,15 @@ fn thread_lines(app: &App, t: &Thread, now: i64, width: usize) -> Vec<Line<'stat
     if let Some(branch) = &t.branch {
         place += &format!(" · {branch}");
     }
-    let place = format!("   {}", shorten(&place, width.saturating_sub(4)));
-    vec![name.into(), place.fg(DIM).into()]
+    let mark = if app.has_terminal(t) { TERMINAL } else { "" };
+    let room = width.saturating_sub(title_width(mark) + 5);
+    let place = shorten(&place, room);
+    let pad = room.saturating_sub(title_width(&place));
+    let place = vec![
+        format!("   {place}{}", " ".repeat(pad + 1)).fg(DIM),
+        mark.fg(Color::Cyan),
+    ];
+    vec![name.into(), place.into()]
 }
 
 fn icon(t: &Thread, now: i64) -> (&'static str, Color) {

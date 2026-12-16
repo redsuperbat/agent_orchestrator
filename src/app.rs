@@ -816,6 +816,10 @@ impl App {
         self.screen.popup(&dir, &["sh", "-c", &command])
     }
 
+    pub fn has_terminal(&self, t: &Thread) -> bool {
+        self.screen.has_terminal(&t.id)
+    }
+
     /// Go to the thread's terminal, below its agent.
     fn open_terminal(&mut self) -> Result<()> {
         // Its shell may have ended just now.

@@ -1206,6 +1206,44 @@ fn a_terminal_stays_with_its_thread() {
     t.agent_says("Press enter to resume");
 }
 
+/// Whether the thread is marked as having a terminal.
+fn is_marked(screen: &str, thread: &str) -> bool {
+    let mut lines = screen.lines().skip_while(|l| !l.contains(thread));
+    lines.nth(1).is_some_and(|l| l.trim_end().ends_with(" >_"))
+}
+
+#[test]
+fn the_list_marks_threads_with_a_terminal() {
+    let t = Tmux::start();
+    t.thread("alpha");
+    open_terminal(&t);
+    t.wait("mark", |left, _| is_marked(left, "alpha"));
+    // Also while another thread is shown, and after a restart.
+    t.thread("beta");
+    let only_alpha = |left: &str, _: &str| is_marked(left, "alpha") && !is_marked(left, "beta");
+    t.wait("mark on alpha only", only_alpha);
+    t.keys(&["q"]);
+    t.wait("sidebar gone", |_, _| t.panes() == 1);
+    t.open();
+    t.wait("mark on alpha only", only_alpha);
+
+    t.keys(&["G"]);
+    t.wait("terminal", |_, _| t.panes() == 3);
+    type_in_terminal(&t, "exit");
+    t.misses(">_");
+}
+
+#[test]
+fn a_long_branch_name_leaves_room_for_the_mark() {
+    let t = Tmux::start();
+    t.begin_in_worktree("extraordinarily longwinded branchname");
+    t.agent_says("did extraordinarily");
+    open_terminal(&t);
+    t.wait("mark", |left, _| {
+        is_marked(left, "✓ extraordinarily") && left.contains("… >_")
+    });
+}
+
 #[test]
 fn leaving_the_shell_closes_the_terminal() {
     let t = Tmux::start();

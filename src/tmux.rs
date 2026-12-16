@@ -229,6 +229,10 @@ impl Screen {
         Ok(())
     }
 
+    pub fn has_terminal(&self, thread: &str) -> bool {
+        self.terminals.contains_key(thread)
+    }
+
     fn find_terminals(&mut self, panes: &[Pane]) {
         let terminals = panes.iter();
         self.terminals = terminals
