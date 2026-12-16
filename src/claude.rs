@@ -33,8 +33,8 @@ const ABOUT_AO: &str = "This session is a thread in ao, which runs many Claude C
     by side. When the user asks for a new thread, start it with `ao new \"<prompt>\"`. Its agent \
     works on its own and sees nothing of this conversation, so put everything it needs in the \
     prompt. `ao new --help` lists the options, such as a git worktree or another project. Don't \
-    start threads the user didn't ask for. `ao thread --help` shows how to list and archive threads; \
-    archive one only when the user asks.";
+    start threads the user didn't ask for. `ao thread --help` shows how to list, archive, resume \
+    and delete threads. Archive or delete one only when the user asks.";
 
 fn about(t: &Thread) -> String {
     format!("{ABOUT_AO} This thread's ID is {}.", t.short_id())

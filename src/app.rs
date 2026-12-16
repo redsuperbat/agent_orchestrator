@@ -13,7 +13,7 @@ use crate::{
 };
 use color_eyre::{
     Result,
-    eyre::{Context, bail, eyre},
+    eyre::{bail, eyre},
 };
 use ratatui::{
     DefaultTerminal,
@@ -64,7 +64,6 @@ pub enum Modal {
     NewThread(Box<Form>),
     Import(Box<Import>),
     Archive(Box<Archive>),
-    Delete(Box<Delete>),
     Diff(Box<DiffView>),
 }
 
@@ -79,16 +78,6 @@ pub struct Archive {
     pub thread: Thread,
     /// Its worktree is removed until it comes back.
     pub frees_worktree: bool,
-}
-
-/// Deleting an archived thread for good.
-pub struct Delete {
-    pub thread: Thread,
-    /// Its folder was made for it, and goes too.
-    pub owns_folder: bool,
-    pub losses: Vec<String>,
-    /// Where "delete" has to be typed when something would be lost.
-    pub input: TextArea<'static>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -253,10 +242,6 @@ enum Job {
         saved: bool,
         result: Result<()>,
     },
-    Deleted {
-        thread: String,
-        result: Result<()>,
-    },
     Named {
         /// As it was when asked.
         thread: Box<Thread>,
@@ -279,7 +264,7 @@ pub struct App {
     scratch: i64,
     pub threads: Vec<Thread>,
     pub selected: Option<Sel>,
-    /// List snoozed, settled and archived threads too.
+    /// List snoozed and settled threads too. Archived ones are never listed.
     pub show_all: bool,
     /// What is searched for, and the threads whose prompts match.
     pub filter: Option<(String, HashSet<String>)>,
@@ -292,8 +277,6 @@ pub struct App {
     pub modal: Option<Modal>,
     pub notice: Option<Notice>,
     pub comments: HashMap<String, Vec<Comment>>,
-    /// Threads whose files are being removed, to archive or delete them.
-    pub removing: HashSet<String>,
     /// Threads Claude is thinking of a name for.
     pub naming: HashSet<String>,
     jobs: (Sender<Job>, Receiver<Job>),
@@ -324,7 +307,6 @@ impl App {
             modal: None,
             notice: None,
             comments: HashMap::new(),
-            removing: HashSet::new(),
             naming: HashSet::new(),
             jobs: mpsc::channel(),
             viewed: true,
@@ -492,6 +474,9 @@ impl App {
     }
 
     fn is_visible(&self, t: &Thread) -> bool {
+        if t.lifecycle == Lifecycle::Archived {
+            return false;
+        }
         match &self.filter {
             Some((text, hits)) if !text.is_empty() => {
                 let text = text.to_lowercase();
@@ -506,9 +491,11 @@ impl App {
         }
     }
 
-    /// Nothing was added yet.
+    /// There is nothing to list.
     pub fn is_empty(&self) -> bool {
-        self.threads.is_empty() && self.projects.iter().all(|p| p.id == self.scratch)
+        let mut threads = self.threads.iter();
+        threads.all(|t| t.lifecycle == Lifecycle::Archived)
+            && self.projects.iter().all(|p| p.id == self.scratch)
     }
 
     pub fn rows(&self) -> Vec<Row> {
@@ -554,13 +541,9 @@ impl App {
     }
 
     fn thread(&self) -> Result<Thread> {
-        let t = self
-            .selected_thread()
-            .ok_or_else(|| eyre!("no thread selected"))?;
-        if self.removing.contains(&t.id) {
-            bail!("its files are still being removed");
-        }
-        Ok(t.clone())
+        self.selected_thread()
+            .cloned()
+            .ok_or_else(|| eyre!("no thread selected"))
     }
 
     fn select(&mut self, sel: Sel) -> Result<()> {
@@ -653,7 +636,6 @@ impl App {
     fn text_input(&mut self) -> Option<&mut TextArea<'static>> {
         match self.modal.as_mut()? {
             Modal::Search(i) | Modal::Rename(i) | Modal::AddProject(i) => Some(i),
-            Modal::Delete(d) => Some(&mut d.input),
             Modal::Diff(d) => d.comment.as_mut(),
             Modal::NewThread(f) => match f.field {
                 Field::Prompt => Some(&mut f.prompt),
@@ -699,23 +681,11 @@ impl App {
             Some(Modal::NewThread(_)) => self.form_key(key),
             Some(Modal::Import(_)) => self.import_key(key),
             Some(Modal::Archive(_)) => self.archive_key(key),
-            Some(Modal::Delete(_)) => self.delete_key(key),
             Some(Modal::Diff(_)) => self.diff_key(key),
         }
     }
 
     fn list_key(&mut self, key: KeyEvent) -> Result<()> {
-        let archived = self
-            .selected_thread()
-            .is_some_and(|t| t.lifecycle == Lifecycle::Archived);
-        if archived
-            && matches!(
-                key.code,
-                KeyCode::Char('x' | 'R' | 's' | 'z' | 'd' | 'l' | 'e' | 't')
-            )
-        {
-            bail!("it is archived: enter brings it back");
-        }
         match key.code {
             KeyCode::Char('q') => self.quit = true,
             KeyCode::Char('j') | KeyCode::Down => self.move_by(1)?,
@@ -892,7 +862,7 @@ impl App {
         }
         let next = self.db.next_to_name()?;
         match next.and_then(|id| self.threads.iter().find(|t| t.id == id)) {
-            Some(t) if !self.removing.contains(&t.id) => self.name(t.clone()),
+            Some(t) => self.name(t.clone()),
             _ => Ok(()),
         }
     }
@@ -1160,21 +1130,22 @@ impl App {
         Ok(())
     }
 
-    // Archiving and deleting
+    // Archiving
 
     fn archive(&mut self) -> Result<()> {
         if let Some(Sel::Project(id)) = self.selected {
-            if self.threads.iter().any(|t| t.project_id == id) {
-                bail!("it still has snoozed, settled or archived threads: press v to list them");
+            let mut threads = self.threads.iter().filter(|t| t.project_id == id);
+            if threads.clone().any(|t| t.lifecycle != Lifecycle::Archived) {
+                bail!("it still has snoozed or settled threads: press v to list them");
+            }
+            if threads.next().is_some() {
+                bail!("it still has archived threads: ao thread delete removes them");
             }
             self.db.delete_project(id)?;
             self.say("Removed the project from the list; its files are untouched");
             return self.refresh();
         }
         let thread = self.thread()?;
-        if thread.lifecycle == Lifecycle::Archived {
-            return self.delete(thread);
-        }
         let frees_worktree = archive::frees_worktree(&thread, &self.threads);
         self.open(Modal::Archive(Box::new(Archive {
             thread,
@@ -1199,7 +1170,6 @@ impl App {
         self.db.archive(&t.id, t.needs_setup || frees_worktree)?;
         self.say(format!("Archived \"{}\"", t.title));
         if frees_worktree {
-            self.removing.insert(t.id.clone());
             let done = self.jobs.0.clone();
             std::thread::spawn(move || {
                 let (saved, result) = archive::put_away_worktree(&t, &project);
@@ -1212,77 +1182,6 @@ impl App {
             });
         }
         self.refresh()
-    }
-
-    fn delete(&mut self, thread: Thread) -> Result<()> {
-        let mut losses = Vec::new();
-        if thread.owns_worktree {
-            losses = self
-                .losses(&thread)
-                .unwrap_or_else(|e| vec![format!("unknown: could not check the worktree ({e})")]);
-        }
-        // An imported session can be in another thread's folder, or below it.
-        let scratch = self.projects.iter().find(|p| p.id == self.scratch);
-        let mut others = self.threads.iter().filter(|t| t.id != thread.id);
-        let owns_folder = thread.project_id == self.scratch
-            && Path::new(&thread.cwd).parent() == scratch.map(|p| Path::new(&p.path))
-            && !others.any(|t| Path::new(&t.cwd).starts_with(&thread.cwd));
-        if owns_folder && Path::new(&thread.cwd).exists() {
-            losses = entries(&thread.cwd)
-                .unwrap_or_else(|e| vec![format!("unknown: could not check the folder ({e})")]);
-        }
-        self.open(Modal::Delete(Box::new(Delete {
-            thread,
-            owns_folder,
-            losses,
-            input: input(""),
-        })))
-    }
-
-    /// What deleting a thread with a worktree would lose for good.
-    fn losses(&self, t: &Thread) -> Result<Vec<String>> {
-        let branch = t.branch.as_deref().unwrap_or("HEAD");
-        if Path::new(&t.cwd).exists() {
-            return git::losses(&t.cwd, branch);
-        }
-        let top = git::toplevel(&self.db.project_of(&t.id)?.path);
-        match top.and_then(|top| Some((git::archived(&top, &t.id)?, top))) {
-            Some((archived, top)) => archived.losses(&top, branch),
-            None => Ok(Vec::new()),
-        }
-    }
-
-    fn delete_key(&mut self, key: KeyEvent) -> Result<()> {
-        let Some(Modal::Delete(d)) = &mut self.modal else {
-            return Ok(());
-        };
-        match key.code {
-            KeyCode::Esc => return self.close_modal(),
-            KeyCode::Enter if d.losses.is_empty() || text(&d.input) == "delete" => {}
-            KeyCode::Enter => return Ok(()),
-            _ => {
-                d.input.input(key);
-                return Ok(());
-            }
-        }
-        let (t, owns_folder) = (d.thread.clone(), d.owns_folder);
-        self.close_modal()?;
-        let project = self.db.project_of(&t.id)?;
-        self.screen.close_terminal(&t.id);
-        self.stop(&t)?;
-        self.removing.insert(t.id.clone());
-        let done = self.jobs.0.clone();
-        // Removing a big worktree takes a while.
-        std::thread::spawn(move || {
-            let result = if owns_folder {
-                delete_folder(&t.cwd)
-            } else {
-                delete_files(&t, &project)
-            };
-            let thread = t.id;
-            let _ = done.send(Job::Deleted { thread, result });
-        });
-        Ok(())
     }
 
     // Diffs
@@ -1492,19 +1391,11 @@ impl App {
                 saved,
                 result,
             } => {
-                self.removing.remove(&thread.id);
                 if !saved {
                     archive::undo(&self.db, &thread)?;
                     self.refresh()?;
                 }
                 result
-            }
-            Job::Deleted { thread, result } => {
-                self.removing.remove(&thread);
-                result?;
-                self.db.delete_thread(&thread)?;
-                self.comments.remove(&thread);
-                self.refresh()
             }
             Job::Named { thread, result } => {
                 self.naming.remove(&thread.id);
@@ -1519,47 +1410,6 @@ impl App {
 fn check_folder(dir: &str) -> Result<()> {
     if !Path::new(dir).is_dir() {
         bail!("there is no folder {dir}");
-    }
-    Ok(())
-}
-
-fn delete_files(t: &Thread, project: &Project) -> Result<()> {
-    let Some(top) = git::toplevel(&project.path) else {
-        if t.owns_worktree && Path::new(&t.cwd).exists() {
-            bail!("{} is no longer a git repository", project.path);
-        }
-        return Ok(());
-    };
-    if let (true, Some(branch)) = (t.owns_worktree, &t.branch) {
-        git::remove_worktree(&top, &t.cwd)?;
-        git::delete_branch(&top, branch)?;
-    }
-    git::forget(&top, &t.id);
-    Ok(())
-}
-
-/// What is in a folder; `/` marks the folders in it.
-fn entries(dir: &str) -> Result<Vec<String>> {
-    let mut names = Vec::new();
-    for entry in std::fs::read_dir(dir)? {
-        let entry = entry?;
-        let end = if entry.file_type()?.is_dir() { "/" } else { "" };
-        names.push(format!("{}{end}", entry.file_name().to_string_lossy()));
-    }
-    names.sort();
-    Ok(names)
-}
-
-fn delete_folder(dir: &str) -> Result<()> {
-    // The agent was just told to quit and may still write a last file.
-    let mut tries = 0;
-    while Path::new(dir).exists() {
-        match std::fs::remove_dir_all(dir) {
-            Err(e) if tries == 4 => return Err(e).wrap_err_with(|| format!("deleting {dir}")),
-            Err(_) => std::thread::sleep(Duration::from_millis(300)),
-            Ok(()) => {}
-        }
-        tries += 1;
     }
     Ok(())
 }

@@ -212,6 +212,34 @@ impl Tmux {
         self.misses("esc go back");
     }
 
+    /// What ao prints with these arguments, run in a window of its own.
+    fn ao(&self, args: &str) -> String {
+        let (out, done) = (self.path("out.txt"), self.path("done"));
+        let home = format!("AO_HOME={}", self.path("home"));
+        let line = format!("{AO} {args} > {out} 2>&1; touch {done}");
+        self.run(&["new-window", "-d", "-t", "main:", "-e", &home, &line]);
+        self.wait("end to ao", |_, _| Path::new(&done).exists());
+        std::fs::remove_file(done).unwrap();
+        std::fs::read_to_string(out).unwrap()
+    }
+
+    /// Run ao and check what it prints.
+    #[track_caller]
+    fn ao_says(&self, args: &str, text: &str) {
+        let out = self.ao(args);
+        assert!(out.contains(text), "no {text} in\n{out}");
+    }
+
+    /// Wait until an archived thread's worktree is gone, for git too.
+    #[track_caller]
+    fn worktree_goes(&self, name: &str) {
+        let path = self.path(&format!("repo__worktrees/{name}"));
+        self.wait("end to the worktree", |_, _| {
+            let known = self.git(&["worktree", "list"]);
+            !Path::new(&path).exists() && !known.contains(&format!("repo__worktrees/{name}"))
+        });
+    }
+
     #[track_caller]
     fn begin(&self, prompt: &str) {
         self.keys(&["n"]);
@@ -708,6 +736,9 @@ fn a_thread_can_use_chrome() {
 #[test]
 fn an_archived_thread_can_be_brought_back() {
     let t = Tmux::start();
+    t.thread("beta");
+    t.keys(&["s"]);
+    t.sees("1 settled");
     t.thread("alpha");
     t.keys(&["D"]);
     t.sees("Archive \"alpha\"?");
@@ -715,19 +746,54 @@ fn an_archived_thread_can_be_brought_back() {
     t.misses("Archive \"alpha\"?");
     t.sees("✓ alpha");
     t.archive("alpha");
-    t.sees("1 archived");
-    t.misses("· alpha");
+    t.misses("✓ alpha");
 
+    // The sidebar doesn't list it, not even in a search.
     t.keys(&["v"]);
-    t.wait("alpha archived", |left, _| {
-        in_order(left, &["Archived", "· alpha"])
+    t.wait("only beta", |left, _| {
+        left.contains("· beta") && !left.contains("· alpha")
     });
-    t.keys(&["g", "s"]);
-    t.sees("it is archived");
-    t.keys(&["Enter"]);
+    t.keys(&["/"]);
+    t.type_text("a");
+    t.sees("· beta");
+    t.type_text("lpha");
+    t.misses("beta");
+    t.misses("· alpha");
+    t.keys(&["Escape"]);
+    t.sees("· beta");
+
+    t.ao_says("thread resume Alpha", "Resumed \"alpha\"");
+    t.sees("● alpha");
+    t.keys(&["g"]);
+    t.agent_says("fake resume");
+    t.ao_says("thread resume alpha", "\"alpha\" is already running");
+    t.ao_says("thread resume gamma", "there is no thread gamma");
+}
+
+#[test]
+fn an_agent_brings_back_an_archived_thread() {
+    let t = Tmux::start();
+    t.thread("alpha");
+    t.archive("alpha");
+    t.thread("beta");
+    // The name is also that of a thread that runs, which can't be meant.
+    t.thread("alpha");
+    t.tell("run ao thread resume alpha");
+    t.agent_says("Resumed \"alpha\"");
+    t.sees("● alpha");
+    // The one that did it is still shown.
+    t.agent_says("did alpha");
+}
+
+#[test]
+fn a_stopped_thread_is_resumed_from_a_shell() {
+    let t = Tmux::start();
+    t.thread("alpha");
+    t.keys(&["x"]);
+    t.sees("○ alpha");
+    t.ao_says("thread resume alpha", "Resumed \"alpha\"");
     t.agent_says("fake resume");
     t.sees("● alpha");
-    t.misses("Archived");
 }
 
 #[test]
@@ -736,20 +802,24 @@ fn deleting_for_good_keeps_the_projects_files() {
     t.thread("write one");
     t.archive("write one");
     t.keys(&["D"]);
-    t.sees("archived threads: press v");
-    t.keys(&["v", "g", "D"]);
-    t.sees("Delete \"write one\" for good?");
-    t.keys(&["Escape"]);
-    t.misses("for good?");
-    t.sees("· write one");
-    t.keys(&["D"]);
-    t.sees("for good?");
-    t.keys(&["Enter"]);
-    t.misses("write one");
-    // The project can go now that it has no threads.
+    t.sees("it still has archived threads");
+    t.ao_says("thread delete 'write one'", "Deleted \"write one\"");
+    assert_eq!(t.list("--all"), "No threads yet\n");
+    // The project can go now that it has no threads. The sidebar may not have noticed yet.
+    std::thread::sleep(Duration::from_millis(1500));
     t.keys(&["D"]);
     t.sees("No projects yet");
     assert!(Path::new(&t.path("repo/written.txt")).exists());
+}
+
+#[test]
+fn only_archived_threads_can_be_deleted() {
+    let t = Tmux::start();
+    t.thread("alpha");
+    t.ao_says("thread delete --force alpha", "\"alpha\" is not archived");
+    t.sees("✓ alpha");
+    t.tell("more");
+    t.agent_says("did more");
 }
 
 // Threads without a project
@@ -791,31 +861,19 @@ fn a_thread_without_a_project_from_start_to_delete() {
     assert_eq!(folders().len(), 2);
     // Archiving leaves the folder.
     t.archive("alpha");
-    t.sees("1 archived");
+    t.misses("✓ alpha");
     assert_eq!(folders().len(), 2);
-    t.keys(&["v"]);
-    t.wait("alpha archived", |left, _| {
-        in_order(left, &["✓ write one", "Archived", "· alpha"])
-    });
-    // Nothing is in this one, so enter is enough.
-    t.keys(&["G", "D"]);
-    t.sees("Also deletes its folder");
-    t.keys(&["Enter"]);
-    t.misses("alpha");
+    // Nothing is in this one.
+    t.ao_says("thread delete alpha", "Deleted \"alpha\"");
     assert_eq!(folders(), std::slice::from_ref(&folder));
 
     t.archive("write one");
-    t.sees("· write one");
-    t.keys(&["D"]);
-    t.sees("  written.txt");
-    t.keys(&["y", "Enter"]);
-    std::thread::sleep(Duration::from_millis(300));
-    assert!(folder.exists());
-    t.keys(&["BSpace"]);
-    t.type_text("delete");
-    t.keys(&["Enter"]);
     t.sees("No projects yet");
+    t.ao_says("thread delete 'write one'", "  written.txt");
+    assert!(folder.join("written.txt").exists());
+    t.ao_says("thread delete --force 'write one'", "Deleted \"write one\"");
     assert!(folders().is_empty());
+    assert_eq!(t.list("--all"), "No threads yet\n");
 }
 
 #[test]
@@ -1027,7 +1085,6 @@ fn a_shell_archives_a_thread_by_name() {
     };
     ao("Beta");
     says("Archived \"beta\"");
-    t.sees("1 archived");
     t.misses("✓ beta");
     t.agent_says("did alpha");
     assert_eq!(t.panes(), 2);
@@ -1040,9 +1097,10 @@ fn a_shell_archives_a_thread_by_name() {
     says("this runs in no thread");
 
     // The conversation goes on where it was.
-    t.keys(&["v", "G", "Enter"]);
-    t.agent_says("fake resume");
+    t.ao_says("thread resume beta", "Resumed \"beta\"");
     t.sees("● beta");
+    t.keys(&["g"]);
+    t.agent_says("fake resume");
 }
 
 #[test]
@@ -1062,8 +1120,7 @@ fn threads_with_the_same_name_are_archived_by_id() {
     t.keys(&[&format!("clear; {AO} thread archive {id}"), "Enter"]);
     t.sees("Archived \"alpha\"");
     t.open();
-    t.sees("1 archived");
-    t.sees("✓ alpha");
+    t.wait("one", |left, _| left.matches("✓ alpha").count() == 1);
 }
 
 #[test]
@@ -1074,11 +1131,11 @@ fn an_agent_archives_its_own_worktree_thread() {
     t.sees("✓ write one");
     let worktree = t.path("repo__worktrees/write-one");
     t.tell("run ao thread archive");
-    t.sees("1 archived");
-    t.wait("worktree gone", |_, _| !Path::new(&worktree).exists());
+    t.misses("✓ write one");
+    t.worktree_goes("write-one");
     nothing_else_runs(&t);
 
-    t.keys(&["v", "g", "Enter"]);
+    t.ao_says("thread resume 'write one'", "Resumed \"write one\"");
     t.agent_says("fake resume");
     let written = Path::new(&worktree).join("written.txt");
     assert_eq!(std::fs::read_to_string(written).unwrap(), "write one\n");
@@ -1117,15 +1174,8 @@ fn archiving_from_a_shell_needs_tmux() {
 // Listing with `ao thread list`
 
 impl Tmux {
-    /// What `ao thread list` prints, run in a window of its own.
     fn list(&self, args: &str) -> String {
-        let (out, done) = (self.path("list.txt"), self.path("listed"));
-        let home = format!("AO_HOME={}", self.path("home"));
-        let line = format!("{AO} thread list {args} > {out} 2>&1; touch {done}");
-        self.run(&["new-window", "-d", "-t", "main:", "-e", &home, &line]);
-        self.wait("list", |_, _| Path::new(&done).exists());
-        std::fs::remove_file(done).unwrap();
-        std::fs::read_to_string(out).unwrap()
+        self.ao(&format!("thread list {args}"))
     }
 }
 
@@ -1276,11 +1326,7 @@ fn only_the_projects_resumable_sessions_are_listed() {
 
     // The worktree isn't ao's to delete.
     t.archive("Worktree");
-    t.keys(&["v", "g", "D"]);
-    t.sees("Delete \"Worktree\" for good?");
-    t.misses("Also deletes");
-    t.keys(&["Enter"]);
-    t.misses("Worktree");
+    t.ao_says("thread delete Worktree", "Deleted \"Worktree\"");
     assert!(Path::new(&tree).exists());
 }
 
@@ -1508,13 +1554,6 @@ fn settling_or_archiving_a_thread_closes_its_terminal() {
     open_terminal(&t);
     t.archive("beta");
     nothing_else_runs(&t);
-
-    // An archived thread gets no new one.
-    t.keys(&["v"]);
-    t.sees("Archived");
-    t.keys(&["G", "t"]);
-    t.sees("it is archived");
-    nothing_else_runs(&t);
 }
 
 #[test]
@@ -1539,23 +1578,40 @@ fn a_worktree_from_start_to_delete() {
 
     t.sees("✓ write one");
     t.archive("write one");
-    t.keys(&["v", "g"]);
-    // A spinner until its files are gone.
-    t.sees("· write one");
-    assert!(!worktree.exists());
-    t.keys(&["D"]);
-    t.sees("uncommitted: written.txt");
-    t.keys(&["y", "Enter"]);
-    std::thread::sleep(Duration::from_millis(300));
-    t.sees("for good?");
-    t.keys(&["BSpace"]);
-    t.type_text("delete");
-    t.keys(&["Enter"]);
-    t.misses("write one");
+    t.worktree_goes("write-one");
+    t.ao_says("thread delete 'write one'", "uncommitted: written.txt");
+    assert_eq!(listed(&t.list("--all"), "write one")[1], "archived");
+    t.ao_says("thread delete --force 'write one'", "Deleted \"write one\"");
     assert!(!worktree.exists());
     // Nothing is left behind, in branches or elsewhere.
     let refs = t.git(&["for-each-ref", "--format=%(refname)"]);
     assert_eq!(refs, "refs/heads/main\n");
+}
+
+#[test]
+fn a_worktree_another_thread_works_in_is_not_deleted() {
+    let t = Tmux::start();
+    t.begin_in_worktree("alpha");
+    t.agent_says("did alpha");
+    t.sees("✓ alpha");
+    let id = "11111111-1111-4111-8111-111111111111";
+    t.session("repo__worktrees/alpha", id, &[PROMPT, TITLE]);
+    t.keys(&["i"]);
+    t.sees("Fence repairs");
+    t.keys(&["Enter"]);
+    t.sees("○ Fence repairs");
+    t.click("✓ alpha");
+    t.agent_says("did alpha");
+    t.archive("alpha");
+    t.misses("✓ alpha");
+    t.ao_says(
+        "thread delete --force alpha",
+        "another thread works in its worktree",
+    );
+    assert!(Path::new(&t.path("repo__worktrees/alpha/setup.txt")).exists());
+    // It can come back, as its worktree never left.
+    t.ao_says("thread resume alpha", "Resumed \"alpha\"");
+    t.sees("● alpha");
 }
 
 /// A worktree thread, "alpha", with a commit and every kind of uncommitted change. Archived.
@@ -1575,10 +1631,7 @@ fn archive_a_worktree(t: &Tmux) {
     std::fs::write(tree.join("sub/added"), "new\n").unwrap();
     t.sees("✓ alpha");
     t.archive("alpha");
-    t.keys(&["v", "g"]);
-    // A spinner until its files are gone. The spaces tell it from the branch.
-    t.sees("· alpha  ");
-    assert!(!tree.exists());
+    t.worktree_goes("alpha");
 }
 
 const CHANGES: &str = " M edited\n D removed\n?? setup.txt\n?? sub/added\n";
@@ -1590,7 +1643,7 @@ fn an_archived_worktree_comes_back_with_its_changes() {
     let tree = t.path("repo__worktrees/alpha");
     let status = || t.git(&["-C", &tree, "status", "--porcelain", "-uall"]);
     let log = || t.git(&["-C", &tree, "log", "-1", "--format=%s %D"]);
-    t.keys(&["Enter"]);
+    t.ao_says("thread resume alpha", "Resumed \"alpha\"");
     t.agent_says("fake resume");
     assert_eq!(status(), CHANGES);
     assert_eq!(log(), "work HEAD -> alpha\n");
@@ -1598,9 +1651,9 @@ fn an_archived_worktree_comes_back_with_its_changes() {
     // Again, and now its branch is deleted meanwhile.
     t.sees("● alpha");
     t.archive("alpha");
-    t.sees("· alpha  ");
+    t.worktree_goes("alpha");
     t.git(&["branch", "-D", "alpha"]);
-    t.keys(&["g", "Enter"]);
+    t.ao_says("thread resume alpha", "Resumed \"alpha\"");
     t.agent_says("fake resume");
     assert_eq!(status(), CHANGES);
     assert_eq!(log(), "work HEAD -> alpha\n");
@@ -1614,7 +1667,7 @@ fn an_archived_worktree_leaves_a_branch_that_moved_on_alone() {
     t.write("edited", b"later\n");
     t.git(&["commit", "-qam", "later"]);
     let tree = t.path("repo__worktrees/alpha");
-    t.keys(&["Enter"]);
+    t.ao_says("thread resume alpha", "Resumed \"alpha\"");
     t.agent_says("fake resume");
     let status = t.git(&["-C", &tree, "status", "--porcelain", "-uall"]);
     assert_eq!(status, CHANGES);

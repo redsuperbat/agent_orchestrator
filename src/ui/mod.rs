@@ -3,7 +3,7 @@
 mod diff;
 
 use crate::{
-    app::{App, Archive, Delete, Field, Form, Import, Load, Modal, Row, snooze_options},
+    app::{App, Archive, Field, Form, Import, Load, Modal, Row, snooze_options},
     db::{self, Group, Lifecycle, Status, Thread},
 };
 use ratatui::{
@@ -40,9 +40,9 @@ const KEYS: &[(&str, &str)] = &[
     ("E", "edit the name"),
     ("s", "settle: done with it; again to undo"),
     ("z", "snooze; again to wake"),
-    ("v", "list snoozed, settled and archived threads too"),
+    ("v", "list snoozed and settled threads too"),
     ("/", "search titles, branches, projects and prompts"),
-    ("D", "archive the thread; again to delete it"),
+    ("D", "archive the thread, or remove an empty project"),
     ("q", "quit; agents and terminals keep running"),
 ];
 
@@ -68,7 +68,6 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         Some(Modal::NewThread(form)) => draw_form(f, area, app, form),
         Some(Modal::Import(i)) => draw_import(f, area, app, i),
         Some(Modal::Archive(a)) => draw_archive(f, area, a),
-        Some(Modal::Delete(d)) => draw_delete(f, area, d),
         _ => {}
     }
 }
@@ -128,16 +127,10 @@ fn draw_list(f: &mut Frame, app: &mut App, area: Rect) {
     }
     let hidden = |l| app.threads.iter().filter(|t| t.lifecycle == l).count();
     let (snoozed, settled) = (hidden(Lifecycle::Snoozed), hidden(Lifecycle::Settled));
-    let archived = hidden(Lifecycle::Archived);
-    if !app.show_all && app.filter.is_none() && snoozed + settled + archived > 0 {
+    if !app.show_all && app.filter.is_none() && snoozed + settled > 0 {
         lines.push(Line::default());
-        if snoozed + settled > 0 {
-            let text = format!(" {snoozed} snoozed · {settled} settled · v");
-            lines.push(Line::from(text).fg(DIM));
-        }
-        if archived > 0 {
-            lines.push(Line::from(format!(" {archived} archived · v")).fg(DIM));
-        }
+        let text = format!(" {snoozed} snoozed · {settled} settled · v");
+        lines.push(Line::from(text).fg(DIM));
     }
     let height = area.height as usize;
     let mut top = app.top.min(lines.len().saturating_sub(height));
@@ -165,11 +158,10 @@ fn heading(app: &App, row: Row, now: i64) -> Option<&'static str> {
     match row {
         Row::Project(_) => Some("Projects without open threads"),
         Row::Thread(i) => match app.threads[i].group(now) {
-            Group::Blocked | Group::YourTurn => None,
+            Group::Blocked | Group::YourTurn | Group::Archived => None,
             Group::Working => Some("Working"),
             Group::Snoozed => Some("Snoozed"),
             Group::Settled => Some("Settled"),
-            Group::Archived => Some("Archived"),
         },
     }
 }
@@ -177,7 +169,6 @@ fn heading(app: &App, row: Row, now: i64) -> Option<&'static str> {
 /// The thread's name, and below it where it works and whether it has a terminal.
 fn thread_lines(app: &App, t: &Thread, now: i64, width: usize) -> Vec<Line<'static>> {
     let (icon, color) = match t.lifecycle {
-        _ if app.removing.contains(&t.id) => (spinner(), DIM),
         Lifecycle::Settled | Lifecycle::Archived => ("·", DIM),
         Lifecycle::Snoozed => ("z", Color::Magenta),
         Lifecycle::Active => icon(t, now),
@@ -452,51 +443,11 @@ fn draw_archive(f: &mut Frame, area: Rect, a: &Archive) {
         lines.push(a.thread.cwd.clone().fg(DIM).into());
         lines.push("Commits and uncommitted changes are kept. Files git ignores are not.".into());
     }
-    lines.push("To bring it back, list it with v and press enter.".into());
+    lines.push("To bring it back, ask an agent or run ao thread resume.".into());
     lines.push(Line::default());
     lines.push("enter archive · esc go back".fg(DIM).into());
     let inner = popup(f, area, " Archive ", 84, lines.len() as u16);
     f.render_widget(Paragraph::new(lines), inner);
-}
-
-fn draw_delete(f: &mut Frame, area: Rect, d: &Delete) {
-    let title = format!("Delete \"{}\" for good?", d.thread.title);
-    let mut lines: Vec<Line> = vec![title.bold().into()];
-    if d.thread.owns_worktree {
-        let branch = d.thread.branch.as_deref().unwrap_or_default();
-        lines.push(format!("Also deletes its worktree and branch {branch}:").into());
-        lines.push(d.thread.cwd.clone().fg(DIM).into());
-    }
-    if d.owns_folder {
-        lines.push("Also deletes its folder:".into());
-        lines.push(d.thread.cwd.clone().fg(DIM).into());
-    }
-    let shown = 12;
-    if !d.losses.is_empty() {
-        lines.push(Line::default());
-        lines.push(
-            "This work exists nowhere else and would be lost:"
-                .red()
-                .into(),
-        );
-        lines.extend(d.losses.iter().take(shown).map(|l| format!("  {l}").into()));
-        if d.losses.len() > shown {
-            lines.push(format!("  and {} more", d.losses.len() - shown).into());
-        }
-    }
-    lines.push(Line::default());
-    let typed = !d.losses.is_empty();
-    lines.push(if typed {
-        "Type delete and press enter · esc go back".fg(DIM).into()
-    } else {
-        "enter delete · esc go back".fg(DIM).into()
-    });
-    let height = lines.len() as u16 + u16::from(typed);
-    let inner = popup(f, area, " Delete ", 84, height);
-    f.render_widget(Paragraph::new(lines), inner);
-    if typed {
-        f.render_widget(&d.input, row(inner, height - 1));
-    }
 }
 
 /// Draw an empty box in the middle, and return the space inside it.

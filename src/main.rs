@@ -4,11 +4,13 @@ mod card;
 mod claude;
 mod config;
 mod db;
+mod delete;
 mod diff;
 mod git;
 mod hook;
 mod list;
 mod new;
+mod resume;
 mod run;
 mod session;
 mod tmux;
@@ -49,7 +51,9 @@ enum Command {
 #[derive(Subcommand)]
 enum ThreadCommand {
     Archive(archive::Args),
+    Delete(delete::Args),
     List(list::Args),
+    Resume(resume::Args),
 }
 
 fn main() -> Result<()> {
@@ -67,6 +71,14 @@ fn main() -> Result<()> {
         Some(Command::Thread(ThreadCommand::Archive(args))) => {
             plain_errors()?;
             archive::run(&args)
+        }
+        Some(Command::Thread(ThreadCommand::Delete(args))) => {
+            plain_errors()?;
+            delete::run(&args)
+        }
+        Some(Command::Thread(ThreadCommand::Resume(args))) => {
+            plain_errors()?;
+            resume::run(&args)
         }
         Some(Command::Thread(ThreadCommand::List(args))) => {
             plain_errors()?;

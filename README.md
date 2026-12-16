@@ -34,9 +34,9 @@ Run `ao` inside tmux. Press `a` to add a project, then `n` to start a thread. Fo
 | `E` | Edit the name |
 | `s` | Settle a finished thread; again to undo |
 | `z` | Snooze; again to wake. It also wakes when it needs you |
-| `v` | List snoozed, settled and archived threads too |
+| `v` | List snoozed and settled threads too |
 | `/` | Search titles, branches, projects and prompts |
-| `D` | Archive the thread; on an archived one, delete it for good. Also removes an empty project |
+| `D` | Archive the thread, or remove an empty project |
 | `q` | Quit; agents and terminals keep running |
 
 With `set -g mouse on` in your tmux config, the mouse works in the sidebar from any pane. Without it, only while the sidebar is focused.
@@ -50,7 +50,7 @@ The list works like an inbox. From top to bottom:
 1. Threads that wait for you: a permission, a question, or a dialog at startup.
 2. Threads where it is your turn. One goes to the top when its agent finishes, fails or is interrupted, and when you wake it or undo settling it.
 3. **Working**, by your latest prompt. Threads whose agent waits for something in the background stay here too, until a turn ends with nothing left to wait for.
-4. **Snoozed**, the next to wake first, then **Settled** and **Archived**, the latest first. `v` shows these.
+4. **Snoozed**, the next to wake first, then **Settled**, the latest first. `v` shows these.
 5. Projects without open threads.
 
 Stopping or resuming an idle agent doesn't move its thread. The time on the right is since the thread last came back to you, or since your prompt while the agent works.
@@ -67,7 +67,7 @@ Each naming is a separate `claude -p` call on Haiku that reads a copy of the con
 
 `t` opens your shell in the thread's folder, below its agent. Each thread can have one. It is shown whenever its thread is selected, and what you started in it keeps running while you look at other threads, stop the agent or quit `ao`. Threads with an open terminal have a highlighted `>_` in the list.
 
-Leave the shell to close the terminal. Settling, archiving or deleting the thread closes it too, and ends what runs in it.
+Leave the shell to close the terminal. Settling or archiving the thread closes it too, and ends what runs in it.
 
 ### Threads without a project
 
@@ -75,13 +75,11 @@ Each one gets an empty folder of its own, in `~/.local/share/agent_orchestrator/
 
 ### Archiving
 
-`D` stops the agent and archives the thread, after you confirm with `enter`. To bring it back, list it with `v` or find it with `/`, and press `enter`: the conversation resumes where it was.
+`D` stops the agent and archives the thread, after you confirm with `enter`. The sidebar no longer shows it, not even in a search. To bring it back, ask an agent for it or run `ao thread resume`: the conversation resumes where it was.
 
 A worktree that ao made is removed meanwhile, unless another thread works in it. Its branch stays, and its uncommitted changes are saved in the repository. Bringing the thread back makes the worktree again, puts the changes back, unstaged, and runs `post_create`. Files that git ignores are not saved. If the branch was deleted, it is made again; if it got new commits while there are uncommitted changes to put back, the worktree starts detached at the old commit.
 
-`D` on an archived thread deletes it for good, with its worktree and branch or its scratch folder. If that would lose work that exists nowhere else, you are shown what and have to type `delete`.
-
-You can archive a thread from a shell too, inside the same tmux server. This doesn't ask first:
+From a shell, inside the same tmux server, archiving doesn't ask first:
 
 ```sh
 ao thread archive "Fix the flaky login test"  # its name or ID
@@ -89,6 +87,13 @@ ao thread archive                             # the thread you are in, from its 
 ```
 
 When a worktree can't be saved, it says why and leaves the thread as it was.
+
+```sh
+ao thread resume "Fix the flaky login test"   # its name or ID; works for stopped threads too
+ao thread delete "Fix the flaky login test"   # an archived one, for good
+```
+
+A resumed thread starts in the background and is listed again. Deleting a thread takes its worktree and branch with it, or its scratch folder. If that would lose work that exists nowhere else, it says what and deletes nothing, unless you add `--force`.
 
 ### Listing threads in a shell
 

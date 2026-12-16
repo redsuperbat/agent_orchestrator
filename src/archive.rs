@@ -17,7 +17,7 @@ use std::{
     process::{Command, Stdio},
 };
 
-/// Stop a thread's agent and archive it. Resume it from the sidebar.
+/// Stop a thread's agent and archive it. `ao thread resume` brings it back.
 ///
 /// Its terminal is closed. A worktree that ao made is removed until the thread comes back: commits
 /// and uncommitted changes are kept, files that git ignores are not.
@@ -34,7 +34,7 @@ pub fn run(args: &Args) -> Result<()> {
     let threads = db.threads()?;
     let own = std::env::var(THREAD_VAR).ok();
     let t = match (&args.thread, &own) {
-        (Some(wanted), _) => find(&threads, wanted)?,
+        (Some(wanted), _) => find(&threads, wanted, |t| t.lifecycle != Lifecycle::Archived)?,
         (None, Some(id)) => db.thread(id)?.ok_or_else(|| eyre!("the thread is gone"))?,
         (None, None) => bail!("this runs in no thread: name the one to archive"),
     };
@@ -79,10 +79,10 @@ pub fn run(args: &Args) -> Result<()> {
     Ok(())
 }
 
-/// The thread with this name, or whose ID starts with it.
-fn find(threads: &[Thread], wanted: &str) -> Result<Thread> {
+/// The thread with this name, or whose ID starts with it. Others are only meant when none of the
+/// `likely` ones has the name.
+pub fn find(threads: &[Thread], wanted: &str, likely: impl Fn(&Thread) -> bool) -> Result<Thread> {
     let name = wanted.trim().to_lowercase();
-    let is_open = |t: &&Thread| t.lifecycle != Lifecycle::Archived;
     let mut found: Vec<&Thread> = threads
         .iter()
         .filter(|t| t.title.to_lowercase() == name)
@@ -90,13 +90,12 @@ fn find(threads: &[Thread], wanted: &str) -> Result<Thread> {
     if found.is_empty() && name.len() >= 4 {
         found = threads.iter().filter(|t| t.id.starts_with(&name)).collect();
     }
-    // An archived one is only meant when no other has the name.
-    if found.iter().any(is_open) {
-        found.retain(is_open);
+    if found.iter().any(|t| likely(t)) {
+        found.retain(|t| likely(t));
     }
     match found[..] {
         [t] => Ok(t.clone()),
-        [] => bail!("there is no thread {wanted}: `ao thread list` shows them"),
+        [] => bail!("there is no thread {wanted}: `ao thread list --all` shows them"),
         _ => {
             let line = |t: &&Thread| format!("\n  {}  {}  {}", t.short_id(), t.title, t.cwd);
             let list: String = found.iter().map(line).collect();

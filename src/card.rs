@@ -2,7 +2,7 @@
 
 use crate::{
     config,
-    db::{Db, Lifecycle, Status},
+    db::{Db, Status},
     ui,
 };
 use color_eyre::Result;
@@ -56,9 +56,7 @@ fn lines(db: &Db) -> Result<Vec<Line<'static>>> {
     }
     lines.push("".into());
     if t.status == Status::Stopped {
-        let hint = if t.lifecycle == Lifecycle::Archived {
-            "Archived. Press enter to bring it back and resume."
-        } else if t.session_id.is_some() {
+        let hint = if t.session_id.is_some() {
             "Stopped. Press enter to resume the conversation."
         } else {
             "Not started. Press enter to start."
