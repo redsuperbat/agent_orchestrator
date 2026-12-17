@@ -114,6 +114,15 @@ pub fn frees_worktree(t: &Thread, threads: &[Thread]) -> bool {
             .any(|o| o.lifecycle != Lifecycle::Archived && Path::new(&o.cwd).starts_with(&t.cwd))
 }
 
+/// Fails while an archived thread's worktree is still being removed: the sidebar archives first and
+/// then takes its time.
+pub fn check_put_away(t: &Thread, threads: &[Thread]) -> Result<()> {
+    if t.lifecycle == Lifecycle::Archived && t.needs_setup && frees_worktree(t, threads) {
+        bail!("{} is still being removed: try again later", t.cwd);
+    }
+    Ok(())
+}
+
 /// Save a thread's worktree in the repository and remove it. Also tells whether it was saved.
 pub fn put_away_worktree(t: &Thread, project: &Project) -> (bool, Result<()>) {
     let save = || {

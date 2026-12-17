@@ -3,7 +3,7 @@
 mod diff;
 
 use crate::{
-    app::{App, Archive, Field, Form, Import, Load, Modal, Row, snooze_options},
+    app::{App, Archive, Field, Form, Import, Load, Modal, Row, Unarchive, snooze_options},
     db::{self, Group, Lifecycle, Status, Thread},
 };
 use ratatui::{
@@ -43,6 +43,7 @@ const KEYS: &[(&str, &str)] = &[
     ("v", "list snoozed and settled threads too"),
     ("/", "search titles, branches, projects and prompts"),
     ("D", "archive the thread, or remove an empty project"),
+    ("A", "search archived threads, to bring one back"),
     ("q", "quit; agents and terminals keep running"),
 ];
 
@@ -68,6 +69,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         Some(Modal::NewThread(form)) => draw_form(f, area, app, form),
         Some(Modal::Import(i)) => draw_import(f, area, app, i),
         Some(Modal::Archive(a)) => draw_archive(f, area, a),
+        Some(Modal::Unarchive(u)) => draw_unarchive(f, area, app, u),
         _ => {}
     }
 }
@@ -195,14 +197,9 @@ fn thread_lines(app: &App, t: &Thread, now: i64, width: usize) -> Vec<Line<'stat
         " ".repeat(pad + 1).into(),
         age.fg(DIM),
     ];
-    let project = app.projects.iter().find(|p| p.id == t.project_id);
-    let mut place = project.map(|p| p.name.clone()).unwrap_or_default();
-    if let Some(branch) = &t.branch {
-        place += &format!(" · {branch}");
-    }
     let mark = if app.has_terminal(t) { TERMINAL } else { "" };
     let room = width.saturating_sub(title_width(mark) + 5);
-    let place = shorten(&place, room);
+    let place = shorten(&app.place(t), room);
     let pad = room.saturating_sub(title_width(&place));
     let place = vec![
         format!("   {place}{}", " ".repeat(pad + 1)).fg(DIM),
@@ -380,20 +377,6 @@ fn draw_form(f: &mut Frame, area: Rect, app: &App, form: &Form) {
 }
 
 fn draw_import(f: &mut Frame, area: Rect, app: &App, import: &Import) {
-    let title = format!(" Import a Claude session into {} ", import.project.name);
-    let inner = popup(f, area, &title, 100, area.height.saturating_sub(8).min(30));
-    let [search, _, list, _, bottom] = Layout::vertical([
-        Constraint::Length(1),
-        Constraint::Length(1),
-        Constraint::Min(0),
-        Constraint::Length(1),
-        Constraint::Length(1),
-    ])
-    .areas(inner);
-    draw_input(f, search, "search: ", &import.filter);
-    let keys = "type to search · ↑↓ select · enter import · esc cancel";
-    f.render_widget(hint(app, keys), bottom);
-
     let sessions = import.matches();
     let note = match &import.load {
         Load::Loading => "Loading…".fg(DIM),
@@ -402,34 +385,88 @@ fn draw_import(f: &mut Frame, area: Rect, app: &App, import: &Import) {
         Load::Ready(_) if sessions.is_empty() => "No matches".fg(DIM),
         Load::Ready(_) => "".into(),
     };
-    f.render_widget(note, list);
-    let now = db::now();
-    let top = (import.at + 1).saturating_sub(list.height as usize);
-    for (i, s) in sessions.iter().enumerate().skip(top) {
-        let y = (i - top) as u16;
-        if y >= list.height {
-            break;
-        }
-        let row = row(list, y);
-        let width = row.width as usize;
+    let choices = sessions.iter().map(|s| {
         // Only worth showing when it isn't the project's own folder.
         let folder = if s.cwd == import.project.path {
             String::new()
         } else {
             let name = std::path::Path::new(&s.cwd).file_name();
-            let name = name.unwrap_or_default().to_string_lossy();
-            format!("  {}", shorten(&name, width / 3))
+            name.unwrap_or_default().to_string_lossy().into_owned()
         };
-        let room = width.saturating_sub(6 + title_width(&folder));
-        let title = shorten(&s.title, room);
-        let pad = room.saturating_sub(title_width(&title));
+        (s.updated_at, s.title.as_str(), folder)
+    });
+    let title = format!(" Import a Claude session into {} ", import.project.name);
+    let keys = "type to search · ↑↓ select · enter import · esc cancel";
+    let keys = hint(app, keys);
+    draw_picker(
+        f,
+        area,
+        &title,
+        &import.filter,
+        note,
+        choices,
+        import.at,
+        keys,
+    );
+}
+
+fn draw_unarchive(f: &mut Frame, area: Rect, app: &App, list: &Unarchive) {
+    let note = match list.matches().next() {
+        None => "No matches".fg(DIM),
+        Some(_) => "".into(),
+    };
+    let choices = list.matches();
+    let choices = choices.map(|t| (t.updated_at, t.title.as_str(), app.place(t)));
+    let keys = "type to search · ↑↓ select · enter bring back · esc cancel";
+    let keys = hint(app, keys);
+    let title = " Archived threads ";
+    draw_picker(f, area, title, &list.filter, note, choices, list.at, keys);
+}
+
+/// Draw a list that is searched by typing. Each choice has a time, a name, and where it belongs.
+#[allow(clippy::too_many_arguments)]
+fn draw_picker<'a>(
+    f: &mut Frame,
+    area: Rect,
+    title: &str,
+    filter: &ratatui_textarea::TextArea<'static>,
+    note: Span,
+    choices: impl Iterator<Item = (i64, &'a str, String)>,
+    at: usize,
+    keys: Line,
+) {
+    let inner = popup(f, area, title, 100, area.height.saturating_sub(8).min(30));
+    let [search, _, list, _, bottom] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Min(0),
+        Constraint::Length(1),
+        Constraint::Length(1),
+    ])
+    .areas(inner);
+    draw_input(f, search, "search: ", filter);
+    f.render_widget(keys, bottom);
+    f.render_widget(note, list);
+    let now = db::now();
+    let height = list.height as usize;
+    let top = (at + 1).saturating_sub(height);
+    for (i, (time, name, place)) in choices.enumerate().skip(top).take(height) {
+        let row = row(list, (i - top) as u16);
+        let width = row.width as usize;
+        let place = match place.as_str() {
+            "" => String::new(),
+            place => format!("  {}", shorten(place, width / 3)),
+        };
+        let room = width.saturating_sub(6 + title_width(&place));
+        let name = shorten(name, room);
+        let pad = room.saturating_sub(title_width(&name));
         let line = Line::from(vec![
-            format!("{:>4}  ", ago(now - s.updated_at)).fg(DIM),
-            title.into(),
+            format!("{:>4}  ", ago(now - time)).fg(DIM),
+            name.into(),
             " ".repeat(pad).into(),
-            folder.fg(DIM),
+            place.fg(DIM),
         ]);
-        if i == import.at {
+        if i == at {
             f.buffer_mut().set_style(row, Style::new().bg(SELECTED));
         }
         f.render_widget(line, row);
@@ -443,7 +480,7 @@ fn draw_archive(f: &mut Frame, area: Rect, a: &Archive) {
         lines.push(a.thread.cwd.clone().fg(DIM).into());
         lines.push("Commits and uncommitted changes are kept. Files git ignores are not.".into());
     }
-    lines.push("To bring it back, ask an agent or run ao thread resume.".into());
+    lines.push("To bring it back, find it with A.".into());
     lines.push(Line::default());
     lines.push("enter archive · esc go back".fg(DIM).into());
     let inner = popup(f, area, " Archive ", 84, lines.len() as u16);

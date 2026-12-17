@@ -37,6 +37,7 @@ Run `ao` inside tmux. Press `a` to add a project, then `n` to start a thread. Fo
 | `v` | List snoozed and settled threads too |
 | `/` | Search titles, branches, projects and prompts |
 | `D` | Archive the thread, or remove an empty project |
+| `A` | Search archived threads, to bring one back |
 | `q` | Quit; agents and terminals keep running |
 
 With `set -g mouse on` in your tmux config, the mouse works in the sidebar from any pane. Without it, only while the sidebar is focused.
@@ -75,7 +76,9 @@ Each one gets an empty folder of its own, in `~/.local/share/agent_orchestrator/
 
 ### Archiving
 
-`D` stops the agent and archives the thread, after you confirm with `enter`. The sidebar no longer shows it, not even in a search. To bring it back, ask an agent for it or run `ao thread resume`: the conversation resumes where it was.
+`D` stops the agent and archives the thread, after you confirm with `enter`. The sidebar no longer shows it, not even in a search with `/`.
+
+To bring it back, press `A`, find it and press `enter`: the conversation resumes where it was. The search is fuzzy, so `fxlgn` finds "Fix the flaky login test". It looks at names, projects and branches, and for whole words or parts of them in your prompts. With several words, in any order, all of them have to match. You can also ask an agent for the thread, or run `ao thread resume`.
 
 A worktree that ao made is removed meanwhile, unless another thread works in it. Its branch stays, and its uncommitted changes are saved in the repository. Bringing the thread back makes the worktree again, puts the changes back, unstaged, and runs `post_create`. Files that git ignores are not saved. If the branch was deleted, it is made again; if it got new commits while there are uncommitted changes to put back, the worktree starts detached at the old commit.
 

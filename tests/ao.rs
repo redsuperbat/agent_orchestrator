@@ -771,6 +771,65 @@ fn an_archived_thread_can_be_brought_back() {
 }
 
 #[test]
+fn an_archived_thread_is_found_with_a_fuzzy_search() {
+    let t = Tmux::start();
+    t.keys(&["A"]);
+    t.sees("there are no archived threads");
+    t.thread("mend the login page");
+    t.tell("paint the 100% fence");
+    t.agent_says("did paint the 100% fence");
+    t.sees("✓ mend the login page");
+    t.archive("mend the login page");
+    t.thread("long pagination");
+    t.archive("long pagination");
+    t.thread("gamma");
+
+    t.keys(&["A"]);
+    t.wait("the latest first, without open threads", |left, _| {
+        let list = left.split("Archived threads").nth(1).unwrap_or_default();
+        in_order(list, &["long pagination", "mend the login page"]) && !list.contains("gamma")
+    });
+    let search = |text: &str| {
+        t.keys(&["BSpace"; 20]);
+        t.sees("long pagination");
+        t.type_text(text);
+    };
+    // Both have the letters, but only one has the word.
+    t.type_text("login");
+    t.wait("the best first", |left, _| {
+        in_order(left, &["mend the login page", "long pagination"])
+    });
+    let only_login = |left: &str| left.contains("mend the login") && !left.contains("long pag");
+    // Words in any order, with letters left out, and in the project's name.
+    search("PGE mnd repo");
+    t.wait("match in the name", |left, _| only_login(left));
+    search("100% fen");
+    t.wait("match in a prompt", |left, _| only_login(left));
+    t.type_text("x");
+    t.sees("No matches");
+    t.keys(&["Enter"]);
+    t.sees("No matches");
+    t.keys(&["BSpace"]);
+    t.wait("match again", |left, _| only_login(left));
+
+    t.keys(&["Enter"]);
+    t.misses("Archived threads");
+    t.sees("● mend the login page");
+    t.agent_says("fake resume");
+    t.sees("gamma");
+    // The agent has the focus.
+    assert_eq!(focus(&t), "1");
+
+    t.keys(&["A"]);
+    t.wait("only the other one", |left, _| {
+        let list = left.split("Archived threads").nth(1).unwrap_or_default();
+        list.contains("long pagination") && !list.contains("login")
+    });
+    t.keys(&["Escape"]);
+    t.misses("Archived threads");
+}
+
+#[test]
 fn an_agent_brings_back_an_archived_thread() {
     let t = Tmux::start();
     t.thread("alpha");

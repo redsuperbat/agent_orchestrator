@@ -6,7 +6,11 @@ use rusqlite::{
     Connection, OptionalExtension, Row, params,
     types::{Assign, FromSql, FromSqlError, FromSqlResult, ToSql, ValueRef},
 };
-use std::{collections::HashSet, path::Path, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    path::Path,
+    time::Duration,
+};
 
 /// An enum stored as text.
 macro_rules! text_enum {
@@ -650,6 +654,16 @@ impl Db {
             "SELECT DISTINCT thread_id FROM turns WHERE prompt LIKE ? ESCAPE '\\'",
         )?;
         let rows = q.query_map([format!("%{escaped}%")], |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// The prompts of each archived thread, one after the other.
+    pub fn archived_prompts(&self) -> Result<HashMap<String, String>> {
+        let mut q = self.0.prepare_cached(
+            "SELECT thread_id, group_concat(prompt, char(10)) FROM turns \
+             JOIN threads t ON t.id = thread_id WHERE t.lifecycle = 'archived' GROUP BY thread_id",
+        )?;
+        let rows = q.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 

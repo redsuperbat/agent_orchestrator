@@ -2,7 +2,7 @@
 
 use crate::{
     archive, config,
-    db::{Db, Lifecycle, Thread},
+    db::{Db, Thread},
     new, tmux,
 };
 use color_eyre::{Result, eyre::bail};
@@ -27,11 +27,7 @@ pub fn run(args: &Args) -> Result<()> {
     if runs(&t) {
         bail!("\"{}\" is already running", t.title);
     }
-    // The sidebar archives first and then takes its time to remove the files.
-    if t.lifecycle == Lifecycle::Archived && t.needs_setup && archive::frees_worktree(&t, &threads)
-    {
-        bail!("{} is still being removed: try again later", t.cwd);
-    }
+    archive::check_put_away(&t, &threads)?;
     new::launch(&db, &t, &size)?;
     println!("Resumed \"{}\" in {}", t.title, t.cwd);
     Ok(())

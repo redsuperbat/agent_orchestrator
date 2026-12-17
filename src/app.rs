@@ -5,7 +5,7 @@ use crate::{
     config::{self, Config},
     db::{self, Db, Lifecycle, Mode, Project, Status, Thread, Turn},
     diff::{self, Comment, Source},
-    git,
+    fuzzy, git,
     new::{self, New, Worktree},
     session::{self, Session},
     tmux::Screen,
@@ -64,6 +64,7 @@ pub enum Modal {
     NewThread(Box<Form>),
     Import(Box<Import>),
     Archive(Box<Archive>),
+    Unarchive(Box<Unarchive>),
     Diff(Box<DiffView>),
 }
 
@@ -78,6 +79,30 @@ pub struct Archive {
     pub thread: Thread,
     /// Its worktree is removed until it comes back.
     pub frees_worktree: bool,
+}
+
+/// The list of archived threads to bring one back from.
+pub struct Unarchive {
+    /// The latest first.
+    threads: Vec<Thread>,
+    /// What each of them is found by.
+    texts: Vec<fuzzy::Text>,
+    pub filter: TextArea<'static>,
+    /// The threads that match the filter, best first.
+    found: Vec<usize>,
+    /// The selected one, among those.
+    pub at: usize,
+}
+
+impl Unarchive {
+    pub fn matches(&self) -> impl Iterator<Item = &Thread> {
+        self.found.iter().map(|i| &self.threads[*i])
+    }
+
+    fn search(&mut self) {
+        self.found = fuzzy::search(&self.texts, &text(&self.filter));
+        self.at = 0;
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -540,6 +565,16 @@ impl App {
         self.threads.iter().find(|t| t.id == *id)
     }
 
+    /// The thread's project, and its branch if it has its own.
+    pub fn place(&self, t: &Thread) -> String {
+        let project = self.projects.iter().find(|p| p.id == t.project_id);
+        let mut place = project.map(|p| p.name.clone()).unwrap_or_default();
+        if let Some(branch) = &t.branch {
+            place += &format!(" · {branch}");
+        }
+        place
+    }
+
     fn thread(&self) -> Result<Thread> {
         self.selected_thread()
             .cloned()
@@ -591,8 +626,10 @@ impl App {
                     input.insert_str(text.replace("\r\n", "\n").replace('\r', "\n"));
                     self.update_search()?;
                 }
-                if let Some(Modal::Import(i)) = &mut self.modal {
-                    i.at = 0;
+                match &mut self.modal {
+                    Some(Modal::Import(i)) => i.at = 0,
+                    Some(Modal::Unarchive(u)) => u.search(),
+                    _ => {}
                 }
                 Ok(())
             }
@@ -623,12 +660,14 @@ impl App {
                 Ok(())
             }
             // Terminals turn the wheel into these keys for programs that don't take the mouse.
-            (Some(Modal::Diff(_) | Modal::Import(_)), MouseEventKind::ScrollDown) => {
-                self.handle_key(KeyCode::Down.into())
-            }
-            (Some(Modal::Diff(_) | Modal::Import(_)), MouseEventKind::ScrollUp) => {
-                self.handle_key(KeyCode::Up.into())
-            }
+            (
+                Some(Modal::Diff(_) | Modal::Import(_) | Modal::Unarchive(_)),
+                MouseEventKind::ScrollDown,
+            ) => self.handle_key(KeyCode::Down.into()),
+            (
+                Some(Modal::Diff(_) | Modal::Import(_) | Modal::Unarchive(_)),
+                MouseEventKind::ScrollUp,
+            ) => self.handle_key(KeyCode::Up.into()),
             _ => Ok(()),
         }
     }
@@ -644,6 +683,7 @@ impl App {
                 _ => None,
             },
             Modal::Import(i) => Some(&mut i.filter),
+            Modal::Unarchive(u) => Some(&mut u.filter),
             _ => None,
         }
     }
@@ -681,6 +721,7 @@ impl App {
             Some(Modal::NewThread(_)) => self.form_key(key),
             Some(Modal::Import(_)) => self.import_key(key),
             Some(Modal::Archive(_)) => self.archive_key(key),
+            Some(Modal::Unarchive(_)) => self.unarchive_key(key),
             Some(Modal::Diff(_)) => self.diff_key(key),
         }
     }
@@ -745,6 +786,7 @@ impl App {
                 self.update_search()?;
             }
             KeyCode::Char('D') => self.archive()?,
+            KeyCode::Char('A') => self.unarchive()?,
             KeyCode::Char('d') => self.open_diff()?,
             KeyCode::Char('l') => {
                 let t = self.thread()?;
@@ -1101,13 +1143,12 @@ impl App {
         let Some(Modal::Import(i)) = &mut self.modal else {
             return Ok(());
         };
-        let last = i.matches().len().saturating_sub(1);
+        if let Some(at) = pick(key, i.at, i.matches().len()) {
+            i.at = at;
+            return Ok(());
+        }
         match key.code {
             KeyCode::Esc => return self.close_modal(),
-            KeyCode::Down => i.at = (i.at + 1).min(last),
-            KeyCode::Up => i.at = i.at.saturating_sub(1),
-            KeyCode::PageDown => i.at = (i.at + 10).min(last),
-            KeyCode::PageUp => i.at = i.at.saturating_sub(10),
             KeyCode::Enter => {
                 let Some(s) = i.matches().get(i.at).copied() else {
                     return Ok(());
@@ -1182,6 +1223,70 @@ impl App {
             });
         }
         self.refresh()
+    }
+
+    /// List the archived threads, to bring one back.
+    fn unarchive(&mut self) -> Result<()> {
+        // One may have been archived from a shell just now.
+        self.refresh()?;
+        let archived = |t: &&Thread| t.lifecycle == Lifecycle::Archived;
+        let threads: Vec<Thread> = self.threads.iter().filter(archived).cloned().collect();
+        if threads.is_empty() {
+            bail!("there are no archived threads");
+        }
+        let prompts = self.db.archived_prompts()?;
+        let texts = threads.iter().map(|t| {
+            let names = format!("{} {}", t.title, self.place(t));
+            fuzzy::Text::new(&names, prompts.get(&t.id).map_or("", |p| p))
+        });
+        let mut list = Unarchive {
+            texts: texts.collect(),
+            threads,
+            filter: input(""),
+            found: Vec::new(),
+            at: 0,
+        };
+        list.search();
+        self.open(Modal::Unarchive(Box::new(list)))
+    }
+
+    fn unarchive_key(&mut self, key: KeyEvent) -> Result<()> {
+        let Some(Modal::Unarchive(u)) = &mut self.modal else {
+            return Ok(());
+        };
+        if let Some(at) = pick(key, u.at, u.found.len()) {
+            u.at = at;
+            return Ok(());
+        }
+        match key.code {
+            KeyCode::Esc => self.close_modal(),
+            KeyCode::Enter => {
+                let Some(id) = u.matches().nth(u.at).map(|t| t.id.clone()) else {
+                    return Ok(());
+                };
+                // It may have changed since the list was opened.
+                let threads = self.db.threads()?;
+                let t = threads.iter().find(|t| t.id == id);
+                let t = t.ok_or_else(|| eyre!("the thread is gone"))?;
+                archive::check_put_away(t, &threads)?;
+                // A search could hide the thread.
+                self.filter = None;
+                self.close_modal()?;
+                if t.pane_id.is_none() {
+                    self.launch(t)?;
+                } else {
+                    self.selected = Some(Sel::Thread(id));
+                    self.refresh()?;
+                }
+                self.screen.focus_agent()
+            }
+            _ => {
+                if u.filter.input(key) {
+                    u.search();
+                }
+                Ok(())
+            }
+        }
     }
 
     // Diffs
@@ -1432,6 +1537,18 @@ pub fn snooze_options() -> Result<Vec<(char, &'static str, i64)>> {
         ('3', "until tomorrow 09:00", morning(1)?),
         ('4', "until Monday 09:00", morning(to_monday)?),
     ])
+}
+
+/// Where a key moves the selection in a list that is searched by typing. None for other keys.
+fn pick(key: KeyEvent, at: usize, len: usize) -> Option<usize> {
+    let by = match key.code {
+        KeyCode::Down => 1,
+        KeyCode::Up => -1,
+        KeyCode::PageDown => 10,
+        KeyCode::PageUp => -10,
+        _ => return None,
+    };
+    Some(at.saturating_add_signed(by).min(len.saturating_sub(1)))
 }
 
 /// The next index in a list that wraps around.

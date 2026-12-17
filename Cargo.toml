@@ -11,6 +11,7 @@ path = "src/main.rs"
 clap = { version = "4.6.10", features = ["derive"] }
 color-eyre = "0.6.5"
 jiff = "1.1.1"
+nucleo-matcher = "0.3.1"
 ratatui = "0.30.2"
 ratatui-textarea = "0.9.5"
 rusqlite = { version = "0.44.0", features = ["bundled"] }
