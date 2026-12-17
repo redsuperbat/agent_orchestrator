@@ -3,8 +3,7 @@
 use crate::{
     archive, claude,
     config::{self, Config},
-    db::{self, Db, Lifecycle, Mode, Project, Status, Thread, Turn},
-    diff::{self, Comment, Source},
+    db::{self, Db, Lifecycle, Mode, Project, Status, Thread},
     fuzzy, git,
     new::{self, New, Worktree},
     pr,
@@ -68,7 +67,6 @@ pub enum Modal {
     Import(Box<Import>),
     Archive(Box<Archive>),
     Unarchive(Box<Unarchive>),
-    Diff(Box<DiffView>),
 }
 
 impl Modal {
@@ -196,69 +194,8 @@ impl<T> From<Result<Vec<T>>> for Load<T> {
     }
 }
 
-pub struct DiffView {
-    pub thread: Thread,
-    pub turns: Vec<Turn>,
-    /// Other threads work in the same folder.
-    pub shared: bool,
-    pub source: Source,
-    pub load: Load<diff::File>,
-    pub file: usize,
-    pub line: usize,
-    pub top: usize,
-    pub left: usize,
-    /// The other end of the selection.
-    pub anchor: Option<usize>,
-    pub comment: Option<TextArea<'static>>,
-    /// Rows of diff that fit on screen, as of the last draw.
-    pub height: usize,
-}
-
-impl DiffView {
-    pub fn current(&self) -> Option<&diff::File> {
-        match &self.load {
-            Load::Ready(files) => files.get(self.file),
-            _ => None,
-        }
-    }
-
-    pub fn selection(&self) -> std::ops::RangeInclusive<usize> {
-        let other = self.anchor.unwrap_or(self.line);
-        self.line.min(other)..=self.line.max(other)
-    }
-
-    fn move_line(&mut self, by: isize) {
-        let last = self
-            .current()
-            .map_or(0, |f| f.lines.len().saturating_sub(1));
-        self.line = self.line.saturating_add_signed(by).min(last);
-        self.scroll();
-    }
-
-    fn scroll(&mut self) {
-        let height = self.height.max(1);
-        self.top = self
-            .top
-            .clamp((self.line + 1).saturating_sub(height), self.line);
-    }
-
-    fn move_file(&mut self, by: isize) {
-        if let Load::Ready(files) = &self.load
-            && !files.is_empty()
-        {
-            self.file = step(self.file, by, files.len());
-            (self.line, self.top, self.left, self.anchor) = (0, 0, 0, None);
-        }
-    }
-}
-
 /// Results from work done in the background.
 enum Job {
-    Diff {
-        thread: String,
-        source: Source,
-        result: Result<Vec<diff::File>>,
-    },
     Sessions {
         project: i64,
         result: Result<Vec<Session>>,
@@ -314,7 +251,6 @@ pub struct App {
     pub lines: Vec<Option<Sel>>,
     pub modal: Option<Modal>,
     pub notice: Option<Notice>,
-    pub comments: HashMap<String, Vec<Comment>>,
     /// Threads Claude is thinking of a name for.
     pub naming: HashSet<String>,
     /// None while it looks for pull requests in the background.
@@ -353,7 +289,6 @@ impl App {
             lines: Vec::new(),
             modal: None,
             notice: None,
-            comments: HashMap::new(),
             naming: HashSet::new(),
             watch: Some(pr::Watch::default()),
             pr_states: HashMap::new(),
@@ -727,14 +662,12 @@ impl App {
                 Ok(())
             }
             // Terminals turn the wheel into these keys for programs that don't take the mouse.
-            (
-                Some(Modal::Diff(_) | Modal::Import(_) | Modal::Unarchive(_)),
-                MouseEventKind::ScrollDown,
-            ) => self.handle_key(KeyCode::Down.into()),
-            (
-                Some(Modal::Diff(_) | Modal::Import(_) | Modal::Unarchive(_)),
-                MouseEventKind::ScrollUp,
-            ) => self.handle_key(KeyCode::Up.into()),
+            (Some(Modal::Import(_) | Modal::Unarchive(_)), MouseEventKind::ScrollDown) => {
+                self.handle_key(KeyCode::Down.into())
+            }
+            (Some(Modal::Import(_) | Modal::Unarchive(_)), MouseEventKind::ScrollUp) => {
+                self.handle_key(KeyCode::Up.into())
+            }
             _ => Ok(()),
         }
     }
@@ -742,7 +675,6 @@ impl App {
     fn text_input(&mut self) -> Option<&mut TextArea<'static>> {
         match self.modal.as_mut()? {
             Modal::Search(i) | Modal::Rename(i) | Modal::AddProject(i) => Some(i),
-            Modal::Diff(d) => d.comment.as_mut(),
             Modal::NewThread(f) => match f.field {
                 Field::Prompt => Some(&mut f.prompt),
                 Field::Branch => Some(&mut f.branch),
@@ -789,7 +721,6 @@ impl App {
             Some(Modal::Import(_)) => self.import_key(key),
             Some(Modal::Archive(_)) => self.archive_key(key),
             Some(Modal::Unarchive(_)) => self.unarchive_key(key),
-            Some(Modal::Diff(_)) => self.diff_key(key),
         }
     }
 
@@ -852,9 +783,8 @@ impl App {
                 self.open(Modal::Search(input(&text)))?;
                 self.update_search()?;
             }
-            KeyCode::Char('D') => self.archive()?,
+            KeyCode::Char('d') => self.archive()?,
             KeyCode::Char('A') => self.unarchive()?,
-            KeyCode::Char('d') => self.open_diff()?,
             KeyCode::Char('l') => {
                 let t = self.thread()?;
                 let dir = git::toplevel(&t.cwd)
@@ -1369,193 +1299,8 @@ impl App {
         }
     }
 
-    // Diffs
-
-    fn open_diff(&mut self) -> Result<()> {
-        let thread = self.thread()?;
-        if git::toplevel(&thread.cwd).is_none() {
-            bail!("not in a git repository: {}", thread.cwd);
-        }
-        let turns = self.db.turns(&thread.id)?;
-        let mut others = self.threads.iter().filter(|t| t.id != thread.id);
-        let shared = others.any(|t| t.cwd == thread.cwd);
-        self.open(Modal::Diff(Box::new(DiffView {
-            thread,
-            turns,
-            shared,
-            source: Source::Uncommitted,
-            load: Load::Loading,
-            file: 0,
-            line: 0,
-            top: 0,
-            left: 0,
-            anchor: None,
-            comment: None,
-            height: 0,
-        })))?;
-        self.load_diff(Source::Uncommitted);
-        Ok(())
-    }
-
-    fn load_diff(&mut self, source: Source) {
-        let Some(Modal::Diff(d)) = &mut self.modal else {
-            return;
-        };
-        d.source = source;
-        d.load = Load::Loading;
-        (d.file, d.line, d.top, d.left, d.anchor) = (0, 0, 0, 0, None);
-        let (t, turns, done) = (d.thread.clone(), d.turns.clone(), self.jobs.0.clone());
-        std::thread::spawn(move || {
-            let result = diff::load(&t, &turns, source);
-            let thread = t.id;
-            let _ = done.send(Job::Diff {
-                thread,
-                source,
-                result,
-            });
-        });
-    }
-
-    fn diff_key(&mut self, key: KeyEvent) -> Result<()> {
-        let Some(Modal::Diff(d)) = &mut self.modal else {
-            return Ok(());
-        };
-        if let Some(field) = &mut d.comment {
-            match key.code {
-                KeyCode::Esc => d.comment = None,
-                KeyCode::Enter if key.modifiers.is_empty() => {
-                    let comment = field.lines().join("\n").trim().to_string();
-                    d.comment = None;
-                    self.add_comment(comment);
-                }
-                KeyCode::Enter => field.insert_newline(),
-                _ => drop(field.input(key)),
-            }
-            return Ok(());
-        }
-        let page = (d.height / 2).max(1) as isize;
-        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-        let last_turn = d.turns.len().saturating_sub(1);
-        match key.code {
-            KeyCode::Esc if d.anchor.is_some() => d.anchor = None,
-            KeyCode::Esc | KeyCode::Char('q') => return self.close_modal(),
-            KeyCode::Char('d') if ctrl => d.move_line(page),
-            KeyCode::Char('u') if ctrl => d.move_line(-page),
-            KeyCode::PageDown => d.move_line(page * 2),
-            KeyCode::PageUp => d.move_line(-page * 2),
-            KeyCode::Char('j') | KeyCode::Down => d.move_line(1),
-            KeyCode::Char('k') | KeyCode::Up => d.move_line(-1),
-            KeyCode::Char('g') | KeyCode::Home => d.move_line(isize::MIN),
-            KeyCode::Char('G') | KeyCode::End => d.move_line(isize::MAX),
-            KeyCode::Char('h') | KeyCode::Left => d.left = d.left.saturating_sub(8),
-            KeyCode::Char('l') | KeyCode::Right => d.left += 8,
-            KeyCode::Char('J') | KeyCode::Tab => d.move_file(1),
-            KeyCode::Char('K') | KeyCode::BackTab => d.move_file(-1),
-            KeyCode::Char('v') => {
-                d.anchor = d.anchor.is_none().then_some(d.line);
-            }
-            KeyCode::Char('1') => self.load_diff(Source::Uncommitted),
-            KeyCode::Char('2') => self.load_diff(Source::Turn(last_turn)),
-            KeyCode::Char('3') => self.load_diff(Source::Branch),
-            KeyCode::Char('r') => {
-                let source = d.source;
-                self.load_diff(source);
-            }
-            KeyCode::Char('[') => {
-                if let Source::Turn(i @ 1..) = d.source {
-                    self.load_diff(Source::Turn(i - 1));
-                }
-            }
-            KeyCode::Char(']') => {
-                if let Source::Turn(i) = d.source
-                    && i < last_turn
-                {
-                    self.load_diff(Source::Turn(i + 1));
-                }
-            }
-            KeyCode::Char('c') if d.current().is_some_and(|f| !f.lines.is_empty()) => {
-                d.comment = Some(input(""));
-            }
-            KeyCode::Char('x') => self.remove_comment(),
-            KeyCode::Char('S') => self.send_comments()?,
-            _ => {}
-        }
-        Ok(())
-    }
-
-    fn add_comment(&mut self, text: String) {
-        let Some(Modal::Diff(d)) = &mut self.modal else {
-            return;
-        };
-        let rows = d.selection();
-        if let Some(file) = d.current().filter(|_| !text.is_empty()) {
-            let comment = Comment {
-                source: d.source,
-                path: file.path.clone(),
-                quote: file.lines[rows.clone()].to_vec(),
-                rows,
-                text,
-            };
-            let id = d.thread.id.clone();
-            d.anchor = None;
-            self.comments.entry(id).or_default().push(comment);
-        }
-    }
-
-    /// Remove the comments on the current line.
-    fn remove_comment(&mut self) {
-        if let Some(Modal::Diff(d)) = &self.modal
-            && let Some(file) = d.current()
-            && let Some(comments) = self.comments.get_mut(&d.thread.id)
-        {
-            comments.retain(|c| !(c.is_on(d.source, file) && c.rows.contains(&d.line)));
-        }
-    }
-
-    /// Put the comments in the agent's input box. The user sends them, as there may be a
-    /// half-written prompt in it.
-    fn send_comments(&mut self) -> Result<()> {
-        let Some(Modal::Diff(d)) = &self.modal else {
-            return Ok(());
-        };
-        let id = d.thread.id.clone();
-        let comments = self.comments.get(&id).filter(|c| !c.is_empty());
-        let message = diff::message(comments.ok_or_else(|| eyre!("no comments yet: c adds one"))?);
-        // The thread may have changed since the diff was opened.
-        let t = self
-            .db
-            .thread(&id)?
-            .ok_or_else(|| eyre!("the thread is gone"))?;
-        let Some(pane) = t.pane_id else {
-            bail!("the agent isn't running: go back and resume it first");
-        };
-        if matches!(t.status, Status::Waiting | Status::Starting) {
-            bail!("the agent is asking something: answer it first");
-        }
-        self.close_modal()?;
-        self.screen.paste(&pane, &message)?;
-        self.screen.focus_agent()?;
-        self.comments.remove(&id);
-        self.say("Comments are in the input box: press enter there to send");
-        Ok(())
-    }
-
     fn finish(&mut self, job: Job) -> Result<()> {
         match job {
-            Job::Diff {
-                thread,
-                source,
-                result,
-            } => {
-                // The user may have moved on to another diff.
-                if let Some(Modal::Diff(d)) = &mut self.modal
-                    && d.thread.id == thread
-                    && d.source == source
-                {
-                    d.load = result.into();
-                }
-                Ok(())
-            }
             Job::Sessions { project, result } => {
                 let threads = self.db.threads()?;
                 if let Some(Modal::Import(i)) = &mut self.modal

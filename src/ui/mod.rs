@@ -1,7 +1,5 @@
 //! Drawing the sidebar and its dialogs.
 
-mod diff;
-
 use crate::{
     app::{App, Archive, Field, Form, Import, Load, Modal, Row, Unarchive, snooze_options},
     db::{self, Group, Lifecycle, Status, Thread},
@@ -31,7 +29,6 @@ const KEYS: &[(&str, &str)] = &[
     ("N", "new thread without a project"),
     ("i", "import a Claude session as a thread"),
     ("a", "add a project"),
-    ("d", "review changes"),
     ("l", "lazygit"),
     ("e", "run $EDITOR in the folder"),
     ("t", "open the thread's terminal, or go to it"),
@@ -44,19 +41,13 @@ const KEYS: &[(&str, &str)] = &[
     ("z", "snooze; again to wake"),
     ("v", "list snoozed and settled threads too"),
     ("/", "search titles, branches, projects and prompts"),
-    ("D", "archive the thread, or remove an empty project"),
+    ("d", "archive the thread, or remove an empty project"),
     ("A", "search archived threads, to bring one back"),
     ("q", "quit; agents and terminals keep running"),
 ];
 
 pub fn draw(f: &mut Frame, app: &mut App) {
     let area = f.area();
-    // The diff remembers how many rows fit, for paging.
-    if let Some(Modal::Diff(view)) = &mut app.modal {
-        let comments = app.comments.get(&view.thread.id).map_or(&[][..], |c| c);
-        diff::draw(f, area, view, comments, app.notice.as_ref());
-        return;
-    }
     let [list, footer] = Layout::vertical([Constraint::Min(0), Constraint::Length(2)]).areas(area);
     draw_list(f, app, list);
     draw_footer(f, app, footer);
@@ -287,7 +278,7 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
         (Some(n), _) if n.error => (n.text.clone(), Color::Red),
         (Some(n), _) => (n.text.clone(), Color::Green),
         (None, Some((text, _))) => (format!("/{text} · esc clears"), Color::Blue),
-        (None, None) => ("n new · d diff · ? keys".into(), DIM),
+        (None, None) => ("n new · d archive · ? keys".into(), DIM),
     };
     let text = Paragraph::new(text).fg(color).wrap(Wrap { trim: true });
     f.render_widget(text, area.inner(Margin::new(1, 0)));

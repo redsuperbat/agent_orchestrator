@@ -206,7 +206,7 @@ impl Tmux {
     /// Archive the selected thread.
     #[track_caller]
     fn archive(&self, title: &str) {
-        self.keys(&["D"]);
+        self.keys(&["d"]);
         self.sees(&format!("Archive \"{title}\"?"));
         self.keys(&["Enter"]);
         self.misses("esc go back");
@@ -740,7 +740,7 @@ fn an_archived_thread_can_be_brought_back() {
     t.keys(&["s"]);
     t.sees("1 settled");
     t.thread("alpha");
-    t.keys(&["D"]);
+    t.keys(&["d"]);
     t.sees("Archive \"alpha\"?");
     t.keys(&["Escape"]);
     t.misses("Archive \"alpha\"?");
@@ -860,13 +860,13 @@ fn deleting_for_good_keeps_the_projects_files() {
     let t = Tmux::start();
     t.thread("write one");
     t.archive("write one");
-    t.keys(&["D"]);
+    t.keys(&["d"]);
     t.sees("it still has archived threads");
     t.ao_says("thread delete 'write one'", "Deleted \"write one\"");
     assert_eq!(t.list("--all"), "No threads yet\n");
     // The project can go now that it has no threads. The sidebar may not have noticed yet.
     std::thread::sleep(Duration::from_millis(1500));
-    t.keys(&["D"]);
+    t.keys(&["d"]);
     t.sees("No projects yet");
     assert!(Path::new(&t.path("repo/written.txt")).exists());
 }
@@ -911,7 +911,7 @@ fn a_thread_without_a_project_from_start_to_delete() {
     let name = folder.file_name().unwrap().to_str().unwrap();
     assert!(name.starts_with("write-one-"), "{name}");
     assert!(folder.join("written.txt").exists());
-    t.keys(&["d"]);
+    t.keys(&["l"]);
     t.sees("not in a git repository");
 
     t.begin("alpha");
@@ -2027,101 +2027,4 @@ fn a_taken_branch_name_is_refused() {
     t.type_text("taken");
     t.keys(&["Enter"]);
     t.sees("branch taken already exists");
-}
-
-// Reviewing
-
-#[test]
-fn reviewing_a_turn_and_commenting_on_it() {
-    let t = Tmux::start();
-    t.thread("write one");
-    t.tell("write two");
-    t.agent_says("did write two");
-    t.sees("✓ write one");
-
-    t.keys(&["d"]);
-    t.wait("both lines", |left, _| {
-        left.contains("+ write one") && left.contains("+ write two")
-    });
-    // The last turn only added the second line.
-    t.keys(&["2"]);
-    t.wait("second turn", |left, _| {
-        left.contains("Turn 2/2") && left.contains("+ write two") && !left.contains("+ write one")
-    });
-    t.keys(&["["]);
-    t.sees("+ write one");
-
-    t.keys(&["G", "c"]);
-    t.sees("Comment");
-    t.type_text("Why this?");
-    t.keys(&["Enter"]);
-    t.sees("S send 1");
-    t.keys(&["S"]);
-    t.wait("comment", |_, right| {
-        in_order(right, &["written.txt:1", "+write one", "Why this?"])
-    });
-}
-
-#[test]
-fn diffs_show_renames_binaries_and_odd_lines() {
-    let t = Tmux::start();
-    t.write("old.txt", b"same\ntext\nhere\n");
-    t.write("odd.txt", b"keep\n-- looks like a header\n");
-    t.git(&["add", "."]);
-    t.git(&["commit", "-qm", "files"]);
-    t.thread("alpha");
-    t.git(&["mv", "old.txt", "new.txt"]);
-    t.write("odd.txt", b"keep\n++ so does this\n\ttabbed\n");
-    t.write("pic.bin", b"\0\x01\x02");
-
-    t.keys(&["d"]);
-    t.sees("rename from old.txt");
-    t.keys(&["J"]);
-    t.wait("odd lines", |left, _| {
-        in_order(
-            left,
-            &[
-                "- -- looks like a header",
-                "+ ++ so does this",
-                "+     tabbed",
-            ],
-        )
-    });
-    t.sees("+2 -1");
-    t.keys(&["J"]);
-    t.sees("Binary files");
-}
-
-#[test]
-fn the_branch_diff_includes_commits() {
-    let t = Tmux::start();
-    t.git(&["switch", "-qc", "feature"]);
-    t.write("feature.txt", b"committed work\n");
-    t.git(&["add", "."]);
-    t.git(&["commit", "-qm", "feature"]);
-    t.thread("alpha");
-    t.keys(&["d"]);
-    t.sees("No changes");
-    t.keys(&["3"]);
-    t.sees("+ committed work");
-}
-
-#[test]
-fn turns_leave_the_staging_area_and_history_alone() {
-    let t = Tmux::start();
-    t.write("a.txt", b"staged\n");
-    t.git(&["add", "a.txt"]);
-    t.write("a.txt", b"not staged\n");
-    let state = || {
-        (
-            t.git(&["status", "--porcelain"]),
-            t.git(&["diff", "--cached"]),
-        )
-    };
-    let before = state();
-    t.thread("alpha");
-    t.keys(&["d"]);
-    t.sees("+ not staged");
-    assert_eq!(state(), before);
-    assert_eq!(t.git(&["log", "--all", "--oneline"]).lines().count(), 1);
 }

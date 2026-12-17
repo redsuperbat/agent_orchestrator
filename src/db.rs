@@ -202,8 +202,6 @@ pub struct Turn {
     pub id: i64,
     pub prompt: String,
     pub last_message: Option<String>,
-    pub start_tree: Option<String>,
-    pub end_tree: Option<String>,
 }
 
 pub struct NewThread<'a> {
@@ -690,7 +688,7 @@ impl Db {
         session_id: &str,
         prompt: &str,
         by_user: bool,
-    ) -> Result<i64> {
+    ) -> Result<()> {
         let now = now();
         let title = (!t.title_custom)
             .then(|| title_from(prompt))
@@ -706,7 +704,7 @@ impl Db {
             "INSERT INTO turns (thread_id, prompt, started_at) VALUES (?, ?, ?)",
             params![t.id, prompt, now],
         )?;
-        Ok(self.0.last_insert_rowid())
+        Ok(())
     }
 
     fn turn_count(&self, thread_id: &str) -> Result<i64> {
@@ -717,36 +715,12 @@ impl Db {
         )?)
     }
 
-    /// Close the running turn and return its ID, or None when there is none.
-    pub fn end_turn(
-        &self,
-        thread_id: &str,
-        outcome: Status,
-        message: Option<&str>,
-    ) -> Result<Option<i64>> {
-        Ok(self
-            .0
-            .query_row(
-                "UPDATE turns SET outcome = ?, last_message = ?, ended_at = ? WHERE ended_at IS NULL \
-                 AND id = (SELECT max(id) FROM turns WHERE thread_id = ?) RETURNING id",
-                params![outcome, message, now(), thread_id],
-                |r| r.get(0),
-            )
-            .optional()?)
-    }
-
-    pub fn set_start_tree(&self, turn: i64, tree: &str) -> Result<()> {
+    /// Close the running turn, if there is one.
+    pub fn end_turn(&self, thread_id: &str, outcome: Status, message: Option<&str>) -> Result<()> {
         self.0.execute(
-            "UPDATE turns SET start_tree = ? WHERE id = ?",
-            params![tree, turn],
-        )?;
-        Ok(())
-    }
-
-    pub fn set_end_tree(&self, turn: i64, tree: &str) -> Result<()> {
-        self.0.execute(
-            "UPDATE turns SET end_tree = ? WHERE id = ?",
-            params![tree, turn],
+            "UPDATE turns SET outcome = ?, last_message = ?, ended_at = ? WHERE ended_at IS NULL \
+             AND id = (SELECT max(id) FROM turns WHERE thread_id = ?)",
+            params![outcome, message, now(), thread_id],
         )?;
         Ok(())
     }
@@ -754,7 +728,7 @@ impl Db {
     /// Oldest first.
     pub fn turns(&self, thread_id: &str) -> Result<Vec<Turn>> {
         let mut q = self.0.prepare_cached(
-            "SELECT id, prompt, last_message, start_tree, end_tree FROM turns WHERE thread_id = ? \
+            "SELECT id, prompt, last_message FROM turns WHERE thread_id = ? \
              ORDER BY id",
         )?;
         let rows = q.query_map([thread_id], |r| {
@@ -762,8 +736,6 @@ impl Db {
                 id: r.get(0)?,
                 prompt: r.get(1)?,
                 last_message: r.get(2)?,
-                start_tree: r.get(3)?,
-                end_tree: r.get(4)?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)

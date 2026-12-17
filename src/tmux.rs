@@ -9,7 +9,6 @@ use color_eyre::{
 };
 use std::{
     collections::HashMap,
-    io::Write,
     process::{Command, Stdio},
 };
 
@@ -327,21 +326,6 @@ impl Screen {
             tmux(&["resize-pane", "-Z", "-t", &self.sidebar])?;
         }
         Ok(())
-    }
-
-    /// Put text in the agent's input box, without sending it.
-    pub fn paste(&self, pane: &str, text: &str) -> Result<()> {
-        let mut load = Command::new("tmux")
-            .args(["load-buffer", "-b", "ao", "-"])
-            .stdin(Stdio::piped())
-            .spawn()?;
-        if let Some(stdin) = load.stdin.as_mut() {
-            stdin.write_all(text.as_bytes())?;
-        }
-        if !load.wait()?.success() {
-            bail!("tmux could not take the text");
-        }
-        tmux(&["paste-buffer", "-p", "-d", "-b", "ao", "-t", pane]).map(drop)
     }
 
     /// Run a program in a popup over the window. Returns right away.

@@ -4,7 +4,6 @@ use crate::{
     claude::{self, Event},
     config,
     db::{Db, Status, Thread},
-    git,
 };
 use color_eyre::Result;
 use std::io::Read;
@@ -46,20 +45,14 @@ fn try_run() -> Result<()> {
 }
 
 fn apply(db: &Db, t: &Thread, event: &Event) -> Result<()> {
-    // The status is saved before the snapshot, which can take a moment.
     if event.hook_event_name == "UserPromptSubmit" && event.agent_id.is_none() {
-        let turn = match claude::task_news(&event.prompt) {
-            Some(news) => db.start_turn(t, &event.session_id, news, false)?,
+        return match claude::task_news(&event.prompt) {
+            Some(news) => db.start_turn(t, &event.session_id, news, false),
             None => {
                 let prompt = claude::without_tags(&event.prompt);
-                db.start_turn(t, &event.session_id, &prompt, true)?
+                db.start_turn(t, &event.session_id, &prompt, true)
             }
         };
-        if let Some(tree) = git::snapshot(&t.cwd) {
-            git::keep(&t.cwd, &t.id, turn, "start", &tree);
-            db.set_start_tree(turn, &tree)?;
-        }
-        return Ok(());
     }
     let Some(status) = event.status(t.status) else {
         return Ok(());
@@ -80,15 +73,7 @@ fn apply(db: &Db, t: &Thread, event: &Event) -> Result<()> {
         Status::Done | Status::Failed | Status::Interrupted | Status::Stopped
     ) {
         let message = event.last_assistant_message.as_deref();
-        let turn = db.end_turn(&t.id, outcome, message)?;
-        // Interrupts and exits allow little time; their diff falls back to what comes next.
-        if let Some(turn) = turn
-            && matches!(outcome, Status::Done | Status::Failed)
-            && let Some(tree) = git::snapshot(&t.cwd)
-        {
-            git::keep(&t.cwd, &t.id, turn, "end", &tree);
-            db.set_end_tree(turn, &tree)?;
-        }
+        db.end_turn(&t.id, outcome, message)?;
     }
     Ok(())
 }

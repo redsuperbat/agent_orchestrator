@@ -25,7 +25,6 @@ Run `ao` inside tmux. Press `a` to add a project, then `n` to start a thread. Fo
 | `N` | New thread without a project |
 | `i` | Import a Claude Code session as a thread |
 | `a` | Add a project |
-| `d` | Review changes |
 | `l` | Open lazygit in the thread's folder |
 | `e` | Run `$EDITOR` in the thread's folder, or an empty project's |
 | `t` | Open the thread's terminal, or go to it |
@@ -37,7 +36,7 @@ Run `ao` inside tmux. Press `a` to add a project, then `n` to start a thread. Fo
 | `z` | Snooze; again to wake. It also wakes when it needs you |
 | `v` | List snoozed and settled threads too |
 | `/` | Search titles, branches, projects and prompts |
-| `D` | Archive the thread, or remove an empty project |
+| `d` | Archive the thread, or remove an empty project |
 | `A` | Search archived threads, to bring one back |
 | `q` | Quit; agents and terminals keep running |
 
@@ -94,13 +93,13 @@ The number comes from Claude's record of the session, so a pull request that onl
 
 ### Threads without a project
 
-Each one gets an empty folder of its own, in `~/.local/share/agent_orchestrator/scratch/`. They say "No project" in the list. The folder isn't a git repository, so there are no worktrees or diffs unless the agent runs `git init` in it. Archiving the thread leaves the folder; deleting it for good deletes the folder too.
+Each one gets an empty folder of its own, in `~/.local/share/agent_orchestrator/scratch/`. They say "No project" in the list. The folder isn't a git repository, so there are no worktrees unless the agent runs `git init` in it. Archiving the thread leaves the folder; deleting it for good deletes the folder too.
 
 Claude doesn't ask whether you trust this folder: ao made it, so it marks it as trusted in Claude's `~/.claude.json`.
 
 ### Archiving
 
-`D` stops the agent and archives the thread, after you confirm with `enter`. The sidebar no longer shows it, not even in a search with `/`.
+`d` stops the agent and archives the thread, after you confirm with `enter`. The sidebar no longer shows it, not even in a search with `/`.
 
 To bring it back, press `A`, find it and press `enter`: the conversation resumes where it was. The search is fuzzy, so `fxlgn` finds "Fix the flaky login test". It looks at names, projects and branches, and for whole words or parts of them in your prompts. With several words, in any order, all of them have to match. You can also ask an agent for the thread, or run `ao thread resume`.
 
@@ -148,17 +147,7 @@ A thread started with Claude in Chrome keeps it when it is resumed. Without `--c
 
 `i` lists the Claude Code sessions started in the project's folder, below it, or in one of its git worktrees. The one you pick becomes a stopped thread with its earlier prompts; `enter` resumes it, in the permission mode it last had. Close the session elsewhere first, or two agents will write to the same conversation.
 
-Sessions are left out when they are a thread already, never got a prompt, ran from a script (`claude -p`), or when their folder is gone. Turns from before the import have no diff.
-
-### Reviewing
-
-| Key | Action |
-| --- | --- |
-| `1` / `2` / `3` | Uncommitted changes / one turn / the whole branch |
-| `[` / `]` | Previous / next turn |
-| `j` / `k`, `J` / `K` | Move by line / by file |
-| `v`, `c`, `x` | Select lines, comment on them, remove a comment |
-| `S` | Put all comments in the agent's input box, for you to send |
+Sessions are left out when they are a thread already, never got a prompt, ran from a script (`claude -p`), or when their folder is gone.
 
 ## Status
 
@@ -195,7 +184,7 @@ post_create = ["npm ci"]  # replaces the list above
 - Agents run in a detached tmux session, `ao-agents`. The selected one is swapped into the pane beside the sidebar, and its terminal is moved below it.
 - Claude reports what it does through hooks passed at launch, so your own Claude settings stay as they are. Only the folders of threads without a project are added to the ones you trust.
 - Threads are kept in `~/.local/share/agent_orchestrator/state.db`, with your prompts and Claude's last answers. Full conversations stay with Claude.
-- Each turn's start and end is saved in the repository as a git tree under `refs/ao/`. Untracked files that aren't ignored are included. Your branches, history and staging area stay as they are, and deleting a thread for good removes them.
+- What an archived worktree had is saved in its repository under `refs/ao/`, until the thread is brought back or deleted for good. Your branches, history and staging area stay as they are.
 - Worktrees go in `<repo>__worktrees/`. If you have allowed the project's `.envrc` in direnv, an identical one in a new worktree is allowed too.
 - `AO_HOME` puts config and data in one folder of your choice.
 

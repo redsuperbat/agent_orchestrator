@@ -5,7 +5,6 @@ mod claude;
 mod config;
 mod db;
 mod delete;
-mod diff;
 mod fuzzy;
 mod git;
 mod hook;
