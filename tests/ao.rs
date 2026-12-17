@@ -1615,6 +1615,178 @@ fn settling_or_archiving_a_thread_closes_its_terminal() {
     nothing_else_runs(&t);
 }
 
+// Pull requests
+
+/// Start ao in a shell where opening a page runs this script instead of the browser, and where
+/// GitHub answers what `github_says` gives it.
+fn start_with_browser(script: &str) -> Tmux {
+    let t = Tmux::shell();
+    std::fs::create_dir(t.path("bin")).unwrap();
+    github_says(&t, r#"{"data":{}}"#);
+    let gh = "cat \"$(dirname \"$0\")/answer\"; echo 'not logged in' >&2; exit 1";
+    for (name, script) in [("open", script), ("xdg-open", script), ("gh", gh)] {
+        use std::os::unix::fs::PermissionsExt;
+        let file = t.path(&format!("bin/{name}"));
+        std::fs::write(&file, format!("#!/bin/sh\n{script}\n")).unwrap();
+        std::fs::set_permissions(&file, PermissionsExt::from_mode(0o755)).unwrap();
+    }
+    let path = format!("export PATH='{}':\"$PATH\"; clear", t.path("bin"));
+    t.keys(&[&path, "Enter"]);
+    t.open();
+    t.keys(&["a"]);
+    t.sees("Add a project");
+    t.keys(&["Enter"]);
+    t.sees(" repo");
+    t
+}
+
+/// The ID of the session that the agent beside the sidebar has.
+fn session_id(t: &Tmux) -> String {
+    let screen = t.run(&["capture-pane", "-p", "-t", "main:0.1"]);
+    let id = screen.lines().find_map(|l| l.strip_prefix("session "));
+    id.expect("the agent shows its session").trim().into()
+}
+
+/// What Claude records when it works on a pull request.
+fn pr_link(number: u32) -> String {
+    format!(
+        r#"{{"type":"pr-link","sessionId":"s","prNumber":{number},"prUrl":"https://github.com/o/r/pull/{number}","prRepository":"o/r"}}"#
+    )
+}
+
+fn github_says(t: &Tmux, answer: &str) {
+    std::fs::write(t.path("bin/answer"), answer).unwrap();
+}
+
+/// The color of this text in the sidebar, as a terminal's number for it.
+fn color(t: &Tmux, text: &str) -> Option<u8> {
+    let screen = t.run(&["capture-pane", "-p", "-e", "-t", "main:0.0"]);
+    let before = screen.split_once(text)?.0;
+    let code = before.rsplit_once("38;5;")?.1;
+    let end = code.find(|c: char| !c.is_ascii_digit())?;
+    code[..end].parse().ok()
+}
+
+/// The line below the thread's name.
+fn place(screen: &str, thread: &str) -> String {
+    let mut lines = screen.lines().skip_while(|l| !l.contains(thread));
+    lines.nth(1).unwrap_or_default().trim().into()
+}
+
+#[test]
+fn a_threads_pull_request_is_listed_and_opened() {
+    let t = start_with_browser("echo \"$1\" >> \"$(dirname \"$0\")/opened\"");
+    let opened = || std::fs::read_to_string(t.path("bin/opened")).unwrap_or_default();
+    t.thread("alpha");
+    let alpha = session_id(&t);
+    t.thread("beta");
+    t.keys(&["p"]);
+    t.sees("the thread has no pull request");
+
+    // Only the thread it belongs to has it, though both work in the same folder.
+    let said =
+        r#"{"type":"user","message":{"content":"a \"pr-link\" to #7"},"prUrl":"https://x/7"}"#;
+    let (first, second) = (pr_link(12), pr_link(34));
+    t.session("repo", &alpha, &[&first, said, ""]);
+    t.wait("pull request", |left, _| {
+        place(left, "alpha").ends_with("#12") && place(left, "beta") == "repo"
+    });
+    t.keys(&["G"]);
+    t.agent_says("did alpha");
+    t.keys(&["p"]);
+    t.wait("page", |_, _| {
+        opened() == "https://github.com/o/r/pull/12\n"
+    });
+
+    // The last one counts, once its line is complete.
+    let (start, end) = second.split_at(40);
+    t.session("repo", &alpha, &[&first, said, start]);
+    std::thread::sleep(Duration::from_millis(1500));
+    t.sees("#12");
+    t.session(
+        "repo",
+        &alpha,
+        &[&first, said, &format!("{start}{end}"), ""],
+    );
+    t.sees("#34");
+
+    // It stays next to the terminal's mark, and after a restart without the session's file.
+    open_terminal(&t);
+    t.wait("both", |left, _| place(left, "alpha").ends_with("#34  >_"));
+    t.keys(&["q"]);
+    t.wait("sidebar gone", |_, _| t.panes() == 1);
+    std::fs::remove_dir_all(t.path("claude")).unwrap();
+    t.open();
+    t.sees("#34");
+}
+
+#[test]
+fn a_browser_that_fails_shows_why() {
+    let t = start_with_browser("echo 'no browser here' >&2; exit 1");
+    t.thread("alpha");
+    t.session("repo", &session_id(&t), &[&pr_link(12), ""]);
+    t.sees("#12");
+    t.keys(&["p"]);
+    t.sees("open: no browser here");
+}
+
+#[test]
+fn a_pull_requests_color_says_how_it_stands() {
+    let t = start_with_browser("");
+    t.thread("alpha");
+    let session = session_id(&t);
+    let mut links = String::new();
+    let (gray, red, green, yellow, blue, magenta, white) = (8, 1, 2, 3, 4, 5, 15);
+    let cases = [
+        // State, draft, mergeable, merge state, checks
+        ("OPEN", false, "MERGEABLE", "CLEAN", "SUCCESS", green),
+        ("OPEN", false, "MERGEABLE", "BLOCKED", "PENDING", yellow),
+        ("OPEN", false, "MERGEABLE", "BLOCKED", "FAILURE", red),
+        ("OPEN", false, "CONFLICTING", "DIRTY", "SUCCESS", red),
+        ("OPEN", false, "MERGEABLE", "BLOCKED", "SUCCESS", blue),
+        ("OPEN", true, "MERGEABLE", "BLOCKED", "FAILURE", white),
+        ("OPEN", false, "UNKNOWN", "UNKNOWN", "SUCCESS", gray),
+        ("CLOSED", false, "MERGEABLE", "BLOCKED", "SUCCESS", gray),
+        ("MERGED", false, "UNKNOWN", "UNKNOWN", "SUCCESS", magenta),
+    ];
+    for (i, (state, draft, mergeable, merge, checks, expected)) in cases.into_iter().enumerate() {
+        // A new pull request is asked about right away.
+        let number = 101 + i as u32;
+        github_says(
+            &t,
+            &format!(
+                r#"{{"data":{{"p0":{{"state":"{state}","isDraft":{draft},"mergeable":"{mergeable}","mergeStateStatus":"{merge}","commits":{{"nodes":[{{"commit":{{"statusCheckRollup":{{"state":"{checks}"}}}}}}]}}}}}}}}"#
+            ),
+        );
+        links += &format!("{}\n", pr_link(number));
+        t.session("repo", &session, &[&links]);
+        let label = format!("#{number}");
+        t.wait(&format!("{expected} for {label}"), |_, _| {
+            color(&t, &label) == Some(expected)
+        });
+    }
+}
+
+#[test]
+fn without_github_the_pull_request_is_still_listed() {
+    let t = start_with_browser("");
+    github_says(&t, "");
+    t.thread("alpha");
+    t.session("repo", &session_id(&t), &[&pr_link(12), ""]);
+    t.sees("no pull request colors: gh: not");
+    t.sees("#12");
+    assert_eq!(color(&t, "#12"), Some(8));
+}
+
+#[test]
+fn only_web_pages_are_opened() {
+    let t = start_with_browser("exit 1");
+    t.thread("alpha");
+    let odd = pr_link(12).replace("https://github.com", "file:///etc");
+    t.session("repo", &session_id(&t), &[&pr_link(34), &odd, ""]);
+    t.sees("#34");
+}
+
 #[test]
 fn a_terminal_needs_a_thread() {
     let t = Tmux::start();

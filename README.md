@@ -9,7 +9,7 @@ nix build            # result/bin/ao
 nix profile install  # or add this flake as an input and use packages.${system}.default
 ```
 
-It needs `tmux`, `git` and `claude` on your `PATH`. `lazygit` and `direnv` are used when you have them.
+It needs `tmux`, `git` and `claude` on your `PATH`. `lazygit`, `direnv` and `gh` are used when you have them.
 
 Run `ao` inside tmux. Press `a` to add a project, then `n` to start a thread. For something that belongs to no project, press `N`.
 
@@ -29,6 +29,7 @@ Run `ao` inside tmux. Press `a` to add a project, then `n` to start a thread. Fo
 | `l` | Open lazygit in the thread's folder |
 | `e` | Run `$EDITOR` in the thread's folder, or an empty project's |
 | `t` | Open the thread's terminal, or go to it |
+| `p` | Open the thread's pull request in the browser |
 | `r` / `x` | Resume / stop the agent |
 | `R` | Have Claude name the thread after what it is working on |
 | `E` | Edit the name |
@@ -69,6 +70,27 @@ Each naming is a separate `claude -p` call on Haiku that reads a copy of the con
 `t` opens your shell in the thread's folder, below its agent. Each thread can have one. It is shown whenever its thread is selected, and what you started in it keeps running while you look at other threads, stop the agent or quit `ao`. Threads with an open terminal have a highlighted `>_` in the list.
 
 Leave the shell to close the terminal. Settling or archiving the thread closes it too, and ends what runs in it.
+
+### Pull requests
+
+A thread whose agent opened a pull request, or worked on one, has its number in the list, such as `#12`. `p` opens it in your browser. With several, it is the last one the agent worked on.
+
+Its color says how it stands:
+
+| Color | Meaning |
+| --- | --- |
+| green | Ready to merge |
+| yellow | Checks are running |
+| red | Checks failed, or it has conflicts |
+| blue | Can't be merged yet, usually because it needs a review |
+| white | Draft |
+| magenta | Merged |
+| gray, struck through | Closed |
+| gray | Not known |
+
+The colors need GitHub's `gh`, logged in. It is asked every 30 seconds, with one request for all threads.
+
+The number comes from Claude's record of the session, so a pull request that only you touched isn't found.
 
 ### Threads without a project
 

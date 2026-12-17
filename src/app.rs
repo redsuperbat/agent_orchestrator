@@ -7,13 +7,14 @@ use crate::{
     diff::{self, Comment, Source},
     fuzzy, git,
     new::{self, New, Worktree},
+    pr,
     session::{self, Session},
     tmux::Screen,
     ui,
 };
 use color_eyre::{
     Result,
-    eyre::{bail, eyre},
+    eyre::{Context, bail, eyre},
 };
 use ratatui::{
     DefaultTerminal,
@@ -37,6 +38,8 @@ use std::{
 
 const TICK: Duration = Duration::from_millis(100);
 const POLL_INTERVAL: Duration = Duration::from_secs(1);
+/// How often GitHub is asked about the pull requests.
+const PR_INTERVAL: Duration = Duration::from_secs(30);
 const NOTICE_TIME: Duration = Duration::from_secs(6);
 /// Lines the list moves for each step of the mouse wheel.
 const WHEEL: usize = 2;
@@ -272,6 +275,16 @@ enum Job {
         thread: Box<Thread>,
         result: Result<String>,
     },
+    PullRequests {
+        watch: pr::Watch,
+        found: Vec<pr::Found>,
+    },
+    PrStates {
+        states: HashMap<String, pr::State>,
+        result: Result<()>,
+    },
+    /// The browser was asked to show a page.
+    Opened(Result<()>),
 }
 
 pub struct Notice {
@@ -304,6 +317,15 @@ pub struct App {
     pub comments: HashMap<String, Vec<Comment>>,
     /// Threads Claude is thinking of a name for.
     pub naming: HashSet<String>,
+    /// None while it looks for pull requests in the background.
+    watch: Option<pr::Watch>,
+    /// How the pull requests stood when last asked, by address.
+    pub pr_states: HashMap<String, pr::State>,
+    /// When that was last asked.
+    prs_asked: Option<Instant>,
+    asking_prs: bool,
+    /// The user knows that asking fails.
+    prs_failed: bool,
     jobs: (Sender<Job>, Receiver<Job>),
     /// Someone is looking at our window.
     viewed: bool,
@@ -333,6 +355,11 @@ impl App {
             notice: None,
             comments: HashMap::new(),
             naming: HashSet::new(),
+            watch: Some(pr::Watch::default()),
+            pr_states: HashMap::new(),
+            prs_asked: None,
+            asking_prs: false,
+            prs_failed: false,
             jobs: mpsc::channel(),
             viewed: true,
             needing: HashSet::new(),
@@ -449,7 +476,47 @@ impl App {
             std::io::stdout().flush()?;
         }
         self.needing = needing;
+        self.find_prs();
+        self.ask_prs();
         self.name_next()
+    }
+
+    /// Look in the listed threads' sessions for pull requests. The first look reads all of them,
+    /// which can take a moment.
+    fn find_prs(&mut self) {
+        let Some(mut watch) = self.watch.take() else {
+            return;
+        };
+        let listed = |t: &&Thread| t.lifecycle != Lifecycle::Archived;
+        let threads: Vec<Thread> = self.threads.iter().filter(listed).cloned().collect();
+        let done = self.jobs.0.clone();
+        std::thread::spawn(move || {
+            let found = watch.look(&threads);
+            let _ = done.send(Job::PullRequests { watch, found });
+        });
+    }
+
+    /// Ask GitHub how the listed threads' pull requests stand, every now and then.
+    fn ask_prs(&mut self) {
+        if self.asking_prs || self.prs_asked.is_some_and(|at| at.elapsed() < PR_INTERVAL) {
+            return;
+        }
+        let listed = self.threads.iter();
+        let listed = listed.filter(|t| t.lifecycle != Lifecycle::Archived);
+        let urls: HashSet<&String> = listed.filter_map(|t| t.pr_url.as_ref()).collect();
+        // Merged is for good.
+        let open = |url: &&String| self.pr_states.get(*url) != Some(&pr::State::Merged);
+        let urls: Vec<String> = urls.into_iter().filter(open).cloned().collect();
+        if urls.is_empty() {
+            return;
+        }
+        self.asking_prs = true;
+        self.prs_asked = Some(Instant::now());
+        let done = self.jobs.0.clone();
+        std::thread::spawn(move || {
+            let (states, result) = pr::states(&urls);
+            let _ = done.send(Job::PrStates { states, result });
+        });
     }
 
     fn needing_now(&self) -> HashSet<String> {
@@ -796,6 +863,7 @@ impl App {
             }
             KeyCode::Char('e') => self.open_editor()?,
             KeyCode::Char('t') => self.open_terminal()?,
+            KeyCode::Char('p') => self.open_pr()?,
             KeyCode::Char('?') => self.open(Modal::Help)?,
             _ => {}
         }
@@ -829,6 +897,18 @@ impl App {
         // Through a shell, as it can have arguments. An error stays on screen.
         let command = format!("{editor} || {{ echo 'Press enter to close.'; read -r _; }}");
         self.screen.popup(&dir, &["sh", "-c", &command])
+    }
+
+    /// Show the thread's pull request in the browser.
+    fn open_pr(&mut self) -> Result<()> {
+        let url = self.thread()?.pr_url;
+        let url = url.ok_or_else(|| eyre!("the thread has no pull request"))?;
+        self.say(format!("Opening {}", pr::label(&url)));
+        let done = self.jobs.0.clone();
+        std::thread::spawn(move || {
+            let _ = done.send(Job::Opened(pr::open(&url)));
+        });
+        Ok(())
     }
 
     pub fn has_terminal(&self, t: &Thread) -> bool {
@@ -1507,6 +1587,29 @@ impl App {
                 self.db.set_generated_title(&thread, &result?)?;
                 self.refresh()
             }
+            Job::PullRequests { watch, found } => {
+                self.watch = Some(watch);
+                let mut changed = false;
+                for f in found {
+                    changed |= self.db.set_pr(&f.thread, &f.url)?;
+                }
+                if changed {
+                    self.prs_asked = None;
+                    self.refresh()?;
+                }
+                Ok(())
+            }
+            Job::PrStates { states, result } => {
+                self.asking_prs = false;
+                self.pr_states.extend(states);
+                // Once is enough: without gh or a network it fails every time.
+                if result.is_err() && !self.prs_failed {
+                    self.prs_failed = true;
+                    return result.wrap_err("no pull request colors");
+                }
+                Ok(())
+            }
+            Job::Opened(result) => result,
         }
     }
 }

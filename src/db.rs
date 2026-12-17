@@ -124,6 +124,8 @@ pub struct Thread {
     /// The branch created for this thread's worktree.
     pub branch: Option<String>,
     pub base_ref: Option<String>,
+    /// The address of the last pull request its agent worked on.
+    pub pr_url: Option<String>,
     pub owns_worktree: bool,
     /// The worktree still has to be created and set up.
     pub needs_setup: bool,
@@ -270,12 +272,14 @@ UPDATE threads SET named_at = unixepoch();
 
 const CHROME: &str = "ALTER TABLE threads ADD COLUMN chrome INTEGER NOT NULL DEFAULT 0;";
 
+const PR_URL: &str = "ALTER TABLE threads ADD COLUMN pr_url TEXT;";
+
 /// One entry per schema version; append, never edit.
-const MIGRATIONS: &[&str] = &[SCHEMA, NAMED_AT, CHROME];
+const MIGRATIONS: &[&str] = &[SCHEMA, NAMED_AT, CHROME, PR_URL];
 
 const THREAD_COLUMNS: &str = "id, project_id, title, title_custom, mode, chrome, session_id, pane_id, cwd, \
-    branch, base_ref, owns_worktree, needs_setup, initial_prompt, status, status_at, unread, \
-    lifecycle, snooze_until, updated_at";
+    branch, base_ref, pr_url, owns_worktree, needs_setup, initial_prompt, status, status_at, \
+    unread, lifecycle, snooze_until, updated_at";
 
 fn thread(row: &Row) -> rusqlite::Result<Thread> {
     Ok(Thread {
@@ -290,6 +294,7 @@ fn thread(row: &Row) -> rusqlite::Result<Thread> {
         cwd: row.get("cwd")?,
         branch: row.get("branch")?,
         base_ref: row.get("base_ref")?,
+        pr_url: row.get("pr_url")?,
         owns_worktree: row.get("owns_worktree")?,
         needs_setup: row.get("needs_setup")?,
         initial_prompt: row.get("initial_prompt")?,
@@ -567,6 +572,15 @@ impl Db {
             params![now(), id],
         )?;
         Ok(())
+    }
+
+    /// Returns whether it is another one than before.
+    pub fn set_pr(&self, id: &str, url: &str) -> Result<bool> {
+        let changed = self.0.execute(
+            "UPDATE threads SET pr_url = ?1 WHERE id = ?2 AND pr_url IS NOT ?1",
+            [url, id],
+        )?;
+        Ok(changed > 0)
     }
 
     pub fn setup_done(&self, id: &str) -> Result<()> {

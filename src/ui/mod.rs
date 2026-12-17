@@ -5,6 +5,7 @@ mod diff;
 use crate::{
     app::{App, Archive, Field, Form, Import, Load, Modal, Row, Unarchive, snooze_options},
     db::{self, Group, Lifecycle, Status, Thread},
+    pr,
 };
 use ratatui::{
     Frame,
@@ -34,6 +35,7 @@ const KEYS: &[(&str, &str)] = &[
     ("l", "lazygit"),
     ("e", "run $EDITOR in the folder"),
     ("t", "open the thread's terminal, or go to it"),
+    ("p", "open the thread's pull request in the browser"),
     ("r", "resume"),
     ("x", "stop the agent"),
     ("R", "name it after what it is working on"),
@@ -168,7 +170,8 @@ fn heading(app: &App, row: Row, now: i64) -> Option<&'static str> {
     }
 }
 
-/// The thread's name, and below it where it works and whether it has a terminal.
+/// The thread's name, and below it where it works, its pull request, and whether it has a
+/// terminal.
 fn thread_lines(app: &App, t: &Thread, now: i64, width: usize) -> Vec<Line<'static>> {
     let (icon, color) = match t.lifecycle {
         Lifecycle::Settled | Lifecycle::Archived => ("·", DIM),
@@ -198,14 +201,35 @@ fn thread_lines(app: &App, t: &Thread, now: i64, width: usize) -> Vec<Line<'stat
         age.fg(DIM),
     ];
     let mark = if app.has_terminal(t) { TERMINAL } else { "" };
-    let room = width.saturating_sub(title_width(mark) + 5);
+    let mut pr = t.pr_url.as_deref().map(pr::label).unwrap_or_default();
+    let state = t.pr_url.as_ref().and_then(|url| app.pr_states.get(url));
+    if !pr.is_empty() && !mark.is_empty() {
+        pr.push(' ');
+    }
+    let room = width.saturating_sub(title_width(&pr) + title_width(mark) + 5);
     let place = shorten(&app.place(t), room);
     let pad = room.saturating_sub(title_width(&place));
     let place = vec![
         format!("   {place}{}", " ".repeat(pad + 1)).fg(DIM),
+        Span::styled(pr, pr_style(state)),
         mark.fg(Color::Black).bg(Color::Cyan).bold(),
     ];
     vec![name.into(), place.into()]
+}
+
+/// None when it isn't known how the pull request stands.
+fn pr_style(state: Option<&pr::State>) -> Style {
+    let color = match state {
+        Some(pr::State::Draft) => Color::White,
+        Some(pr::State::Running) => Color::Yellow,
+        Some(pr::State::Failing) => Color::Red,
+        Some(pr::State::Ready) => Color::Green,
+        Some(pr::State::Blocked) => Color::Blue,
+        Some(pr::State::Merged) => Color::Magenta,
+        Some(pr::State::Closed) => return Style::new().fg(DIM).crossed_out(),
+        None => DIM,
+    };
+    Style::new().fg(color)
 }
 
 fn icon(t: &Thread, now: i64) -> (&'static str, Color) {
