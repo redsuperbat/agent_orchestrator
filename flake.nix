@@ -36,6 +36,7 @@
             rustfmt
             clippy
             rust-analyzer
+            python3
           ];
 
           # Lets rust-analyzer find the standard library sources.
