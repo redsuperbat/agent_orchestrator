@@ -17,8 +17,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 const SELECTED: Color = Color::Indexed(237);
 const DIM: Color = Color::DarkGray;
-/// Marks a thread with an open terminal.
-const TERMINAL: &str = ">_";
+/// Marks a thread with an open terminal. The spaces are part of its colored background.
+const TERMINAL: &str = " >_ ";
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
 const KEYS: &[(&str, &str)] = &[
@@ -215,7 +215,7 @@ fn thread_lines(app: &App, t: &Thread, now: i64, width: usize) -> Vec<Line<'stat
     let pad = room.saturating_sub(title_width(&place));
     let place = vec![
         format!("   {place}{}", " ".repeat(pad + 1)).fg(DIM),
-        mark.fg(Color::Cyan),
+        mark.fg(Color::Black).bg(Color::Cyan).bold(),
     ];
     vec![name.into(), place.into()]
 }

@@ -65,7 +65,7 @@ Each naming is a separate `claude -p` call on Haiku that reads a copy of the con
 
 ### Terminals
 
-`t` opens your shell in the thread's folder, below its agent. Each thread can have one. It is shown whenever its thread is selected, and what you started in it keeps running while you look at other threads, stop the agent or quit `ao`. Threads with an open terminal have a `>_` in the list.
+`t` opens your shell in the thread's folder, below its agent. Each thread can have one. It is shown whenever its thread is selected, and what you started in it keeps running while you look at other threads, stop the agent or quit `ao`. Threads with an open terminal have a highlighted `>_` in the list.
 
 Leave the shell to close the terminal. Settling, archiving or deleting the thread closes it too, and ends what runs in it.
 

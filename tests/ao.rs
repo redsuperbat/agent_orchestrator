@@ -1435,6 +1435,9 @@ fn the_list_marks_threads_with_a_terminal() {
     t.thread("alpha");
     open_terminal(&t);
     t.wait("mark", |left, _| is_marked(left, "alpha"));
+    // On a cyan background, also in the selected thread.
+    let colors = t.run(&["capture-pane", "-p", "-e", "-t", "main:0.0"]);
+    assert!(colors.contains("48;5;6m >_ "), "{colors:?}");
     // Also while another thread is shown, and after a restart.
     t.thread("beta");
     let only_alpha = |left: &str, _: &str| is_marked(left, "alpha") && !is_marked(left, "beta");
@@ -1457,7 +1460,7 @@ fn a_long_branch_name_leaves_room_for_the_mark() {
     t.agent_says("did extraordinarily");
     open_terminal(&t);
     t.wait("mark", |left, _| {
-        is_marked(left, "✓ extraordinarily") && left.contains("… >_")
+        is_marked(left, "✓ extraordinarily") && left.contains("…  >_")
     });
 }
 
