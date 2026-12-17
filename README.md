@@ -96,6 +96,8 @@ The number comes from Claude's record of the session, so a pull request that onl
 
 Each one gets an empty folder of its own, in `~/.local/share/agent_orchestrator/scratch/`. They say "No project" in the list. The folder isn't a git repository, so there are no worktrees or diffs unless the agent runs `git init` in it. Archiving the thread leaves the folder; deleting it for good deletes the folder too.
 
+Claude doesn't ask whether you trust this folder: ao made it, so it marks it as trusted in Claude's `~/.claude.json`.
+
 ### Archiving
 
 `D` stops the agent and archives the thread, after you confirm with `enter`. The sidebar no longer shows it, not even in a search with `/`.
@@ -191,7 +193,7 @@ post_create = ["npm ci"]  # replaces the list above
 ## How it works
 
 - Agents run in a detached tmux session, `ao-agents`. The selected one is swapped into the pane beside the sidebar, and its terminal is moved below it.
-- Claude reports what it does through hooks passed at launch, so your own Claude settings stay as they are.
+- Claude reports what it does through hooks passed at launch, so your own Claude settings stay as they are. Only the folders of threads without a project are added to the ones you trust.
 - Threads are kept in `~/.local/share/agent_orchestrator/state.db`, with your prompts and Claude's last answers. Full conversations stay with Claude.
 - Each turn's start and end is saved in the repository as a git tree under `refs/ao/`. Untracked files that aren't ignored are included. Your branches, history and staging area stay as they are, and deleting a thread for good removes them.
 - Worktrees go in `<repo>__worktrees/`. If you have allowed the project's `.envrc` in direnv, an identical one in a new worktree is allowed too.

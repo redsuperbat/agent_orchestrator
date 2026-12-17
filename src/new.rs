@@ -1,6 +1,7 @@
 //! Creating threads and starting their agents, from the sidebar or with `ao new`.
 
 use crate::{
+    claude,
     config::{self, Config},
     db::{self, Db, Mode, NewThread, Project, Thread},
     git,
@@ -156,6 +157,8 @@ pub fn create(db: &Db, new: &New) -> Result<Thread> {
         let name = name.as_deref().unwrap_or("thread");
         cwd = format!("{path}/{name}-{}", short_id());
         std::fs::create_dir(&cwd).wrap_err_with(|| format!("creating {cwd}"))?;
+        // When this fails, Claude asks the user instead.
+        let _ = claude::trust(&cwd);
     }
     let id = db.add_thread(&NewThread {
         project_id: new.project.id,

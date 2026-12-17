@@ -935,6 +935,70 @@ fn a_thread_without_a_project_from_start_to_delete() {
     assert_eq!(t.list("--all"), "No threads yet\n");
 }
 
+/// Start a thread without a project, and give back its folder.
+#[track_caller]
+fn begin_without_project(t: &Tmux, prompt: &str) -> String {
+    t.keys(&["N"]);
+    t.sees("New thread");
+    t.type_text(prompt);
+    t.keys(&["Enter"]);
+    t.agent_says(&format!("did {prompt}"));
+    let entries = std::fs::read_dir(t.path("home/scratch")).unwrap();
+    let mut folders = entries.map(|e| e.unwrap().path());
+    let folder = folders.find(|f| f.to_str().unwrap().contains(&format!("/{prompt}-")));
+    folder.unwrap().to_str().unwrap().into()
+}
+
+#[test]
+fn claude_trusts_the_folder_of_a_thread_without_a_project() {
+    let t = Tmux::start();
+    std::fs::create_dir(t.path("claude")).unwrap();
+    let state = t.path("claude/.claude.json");
+    let before = r#"{
+  "numStartups": 3,
+  "projects": {
+    "/elsewhere": {
+      "hasTrustDialogAccepted": false
+    }
+  },
+  "account": "me"
+}"#;
+    std::fs::write(&state, before).unwrap();
+    // The user's own folders are for them to trust.
+    t.begin_in_worktree("beta");
+    t.agent_says("did beta");
+    assert_eq!(std::fs::read_to_string(&state).unwrap(), before);
+
+    let folder = begin_without_project(&t, "alpha");
+    // Nothing else changes.
+    let entry = format!(
+        "    }},\n    \"{folder}\": {{\n      \"hasTrustDialogAccepted\": true\n    }}\n  }},"
+    );
+    let after = before.replace("    }\n  },", &entry);
+    assert_eq!(std::fs::read_to_string(&state).unwrap(), after);
+
+    // No lock or half-written file stays behind.
+    let files = std::fs::read_dir(t.path("claude")).unwrap();
+    assert_eq!(files.count(), 1);
+}
+
+#[test]
+fn claudes_settings_are_left_alone_when_they_cannot_be_changed() {
+    let t = Tmux::start();
+    std::fs::create_dir(t.path("claude")).unwrap();
+    let state = t.path("claude/.claude.json");
+    std::fs::write(&state, "{ half").unwrap();
+    begin_without_project(&t, "alpha");
+    assert_eq!(std::fs::read_to_string(&state).unwrap(), "{ half");
+
+    // Claude is writing, for longer than ao waits.
+    std::fs::write(&state, "{}").unwrap();
+    std::fs::create_dir(t.path("claude/.claude.json.lock")).unwrap();
+    begin_without_project(&t, "beta");
+    assert_eq!(std::fs::read_to_string(&state).unwrap(), "{}");
+    assert!(Path::new(&t.path("claude/.claude.json.lock")).exists());
+}
+
 #[test]
 fn projects_without_threads_come_last() {
     let t = Tmux::start();

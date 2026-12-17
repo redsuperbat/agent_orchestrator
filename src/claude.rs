@@ -1,6 +1,7 @@
 //! Everything specific to Claude Code: how to start it, and what its hooks mean.
 
 use crate::{
+    config,
     db::{self, Status, Thread},
     run::in_env,
 };
@@ -10,7 +11,15 @@ use color_eyre::{
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::{path::Path, process::Stdio};
+use std::{
+    fs,
+    io::{ErrorKind, Write},
+    os::unix::fs::OpenOptionsExt,
+    path::{Path, PathBuf},
+    process::Stdio,
+    thread,
+    time::{Duration, Instant},
+};
 
 /// Events to report. Passed at launch, so the user's own settings stay untouched; Claude runs
 /// these next to any hooks found there.
@@ -77,6 +86,81 @@ pub fn args(t: &Thread, ao: &Path) -> Vec<String> {
         args.extend(["--".into(), prompt.clone()]);
     }
     args
+}
+
+/// Claude's lock on its state file: a folder next to it, there while someone writes.
+struct Lock(PathBuf);
+
+impl Lock {
+    fn take(file: &Path) -> Result<Self> {
+        let mut dir = file.as_os_str().to_owned();
+        dir.push(".lock");
+        let dir = PathBuf::from(dir);
+        let start = Instant::now();
+        loop {
+            match fs::create_dir(&dir) {
+                Ok(()) => return Ok(Self(dir)),
+                // Claude holds it for a few milliseconds. The sidebar waits for this.
+                Err(e)
+                    if e.kind() == ErrorKind::AlreadyExists
+                        && start.elapsed() < Duration::from_secs(1) =>
+                {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(e) => return Err(e).wrap_err_with(|| format!("locking {}", file.display())),
+            }
+        }
+    }
+}
+
+impl Drop for Lock {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir(&self.0);
+    }
+}
+
+/// Record that the user trusts this folder, so Claude doesn't ask when it starts there. Only for
+/// folders that ao made and that are still empty.
+pub fn trust(dir: &str) -> Result<()> {
+    let path = config::claude_state();
+    if !path.exists() {
+        // Claude has never run, and sets itself up first.
+        return Ok(());
+    }
+    let _lock = Lock::take(&path)?;
+    // It can be a link to where the user keeps their settings.
+    let path = path.canonicalize()?;
+    let mut state: Value = serde_json::from_slice(&fs::read(&path)?)?;
+    let projects = state
+        .as_object_mut()
+        .ok_or_else(|| eyre!("{} holds no settings", path.display()))?
+        .entry("projects")
+        .or_insert_with(|| json!({}));
+    let project = projects
+        .as_object_mut()
+        .ok_or_else(|| eyre!("{} lists no projects", path.display()))?
+        .entry(dir)
+        .or_insert_with(|| json!({}));
+    project["hasTrustDialogAccepted"] = true.into();
+
+    // Replaced in one step, as running agents read it at any time.
+    let new = path.with_extension(format!("json.tmp.ao.{}", std::process::id()));
+    let write = || -> Result<()> {
+        // It can hold secrets.
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&new)?;
+        file.write_all(&serde_json::to_vec_pretty(&state)?)?;
+        file.set_permissions(fs::metadata(&path)?.permissions())?;
+        file.sync_all()?;
+        Ok(fs::rename(&new, &path)?)
+    };
+    write().inspect_err(|_| {
+        let _ = fs::remove_file(&new);
+    })
 }
 
 /// Ask Claude what the thread is about now. It reads a copy of the conversation that isn't saved,

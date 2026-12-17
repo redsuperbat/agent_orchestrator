@@ -96,11 +96,21 @@ pub fn scratch_dir() -> PathBuf {
     data_dir().join("scratch")
 }
 
-/// Where Claude Code keeps its own files.
-pub fn claude_dir() -> PathBuf {
+fn own_claude_dir() -> Option<PathBuf> {
     std::env::var_os("CLAUDE_CONFIG_DIR")
         .filter(|dir| !dir.is_empty())
-        .map_or_else(|| home().join(".claude"), PathBuf::from)
+        .map(PathBuf::from)
+}
+
+/// Where Claude Code keeps its own files.
+pub fn claude_dir() -> PathBuf {
+    own_claude_dir().unwrap_or_else(|| home().join(".claude"))
+}
+
+/// Where Claude Code keeps what it knows about each folder. By default that is next to its other
+/// files, not among them.
+pub fn claude_state() -> PathBuf {
+    own_claude_dir().unwrap_or_else(home).join(".claude.json")
 }
 
 fn home() -> PathBuf {
