@@ -10,6 +10,7 @@ use crate::{
     session::{self, Session},
     tmux::Screen,
     ui,
+    vim::Vim,
 };
 use color_eyre::{
     Result,
@@ -26,13 +27,13 @@ use ratatui::{
         execute,
     },
 };
-use ratatui_textarea::TextArea;
+use ratatui_textarea::{TextArea, WrapMode};
 use std::{
     collections::{HashMap, HashSet},
     io::Write,
     path::Path,
     sync::mpsc::{self, Receiver, Sender},
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 const TICK: Duration = Duration::from_millis(100);
@@ -128,6 +129,8 @@ pub struct Form {
     pub worktree: Option<bool>,
     pub chrome: bool,
     pub prompt: TextArea<'static>,
+    /// Vim's modes, for the prompt.
+    pub vim: Vim,
     pub branch: TextArea<'static>,
     pub base: TextArea<'static>,
     pub error: Option<String>,
@@ -236,6 +239,8 @@ pub struct Notice {
 pub struct App {
     db: Db,
     cfg: Config,
+    /// When the config file last changed, as of the last look. None when there is none.
+    cfg_changed: Option<SystemTime>,
     screen: Screen,
     pub projects: Vec<Project>,
     /// The built-in project that holds the threads without one. It is always last in `projects`.
@@ -280,6 +285,7 @@ impl App {
         let mut app = Self {
             db,
             cfg,
+            cfg_changed: config_changed(),
             screen,
             projects: Vec::new(),
             scratch,
@@ -385,6 +391,30 @@ impl App {
         self.screen.close();
     }
 
+    /// Take up the config file's changes, such as those made with `c`.
+    fn reload_config(&mut self) {
+        let changed = config_changed();
+        if changed == self.cfg_changed {
+            return;
+        }
+        self.cfg_changed = changed;
+        match Config::load() {
+            Ok(cfg) => {
+                if cfg.sidebar_width != self.cfg.sidebar_width {
+                    self.screen.set_width(cfg.sidebar_width);
+                }
+                self.cfg = cfg;
+                self.say("Config reloaded");
+            }
+            // The last good one stays. The sidebar has no room for where in the file.
+            Err(e) => {
+                let toml = e.root_cause().downcast_ref::<toml::de::Error>();
+                let why = toml.map_or_else(|| format!("{e:#}"), |t| t.message().to_string());
+                self.fail(&eyre!("config.toml: {why}"));
+            }
+        }
+    }
+
     fn say(&mut self, text: impl Into<String>) {
         self.notice = Some(Notice {
             text: text.into(),
@@ -405,6 +435,7 @@ impl App {
 
     /// Compare with tmux, which knows what really runs, then show the result.
     fn poll(&mut self) -> Result<()> {
+        self.reload_config();
         // Read before the panes: `ao new` can start an agent in between, which would look gone.
         let threads = self.db.threads()?;
         let (panes, viewed) = self.screen.poll()?;
@@ -818,6 +849,7 @@ impl App {
                 self.screen.popup(&dir, &["lazygit"])?;
             }
             KeyCode::Char('e') => self.open_editor()?,
+            KeyCode::Char('c') => self.edit_config()?,
             KeyCode::Char('t') => self.open_terminal()?,
             KeyCode::Char('p') => self.open_pr()?,
             KeyCode::Char('f') => {
@@ -852,13 +884,29 @@ impl App {
             _ => self.thread()?.cwd,
         };
         check_folder(&dir)?;
+        self.edit(&dir, &[])
+    }
+
+    /// Open ao's config file in the user's editor. The changes count as soon as it is saved.
+    fn edit_config(&self) -> Result<()> {
+        let dir = config::config_dir();
+        std::fs::create_dir_all(&dir)
+            .wrap_err_with(|| format!("could not create {}", dir.display()))?;
+        let path = config::path();
+        self.edit(&dir.to_string_lossy(), &[&path.to_string_lossy()])
+    }
+
+    /// Run the user's editor in a popup, in this folder and with these files.
+    fn edit(&self, dir: &str, files: &[&str]) -> Result<()> {
         let editor = std::env::var("EDITOR").unwrap_or_default();
         if editor.trim().is_empty() {
             bail!("$EDITOR is not set");
         }
         // Through a shell, as it can have arguments. An error stays on screen.
-        let command = format!("{editor} || {{ echo 'Press enter to close.'; read -r _; }}");
-        self.screen.popup(&dir, &["sh", "-c", &command])
+        let command = format!("{editor} \"$@\" || {{ echo 'Press enter to close.'; read -r _; }}");
+        let mut program = vec!["sh", "-c", &command, "sh"];
+        program.extend(files);
+        self.screen.popup(dir, &program)
     }
 
     /// Show the thread's pull request in the browser.
@@ -1120,7 +1168,8 @@ impl App {
             mode: self.cfg.mode,
             worktree: None,
             chrome: false,
-            prompt: input(""),
+            prompt: prompt_input(),
+            vim: Vim::new(),
             branch: input(""),
             base: input(""),
             error: None,
@@ -1143,6 +1192,9 @@ impl App {
             KeyCode::Right | KeyCode::Char(' ') => 1,
             _ => 0,
         };
+        if form.field == Field::Prompt && !new_line && form.vim.key(key, &mut form.prompt) {
+            return Ok(());
+        }
         match (key.code, form.field) {
             (KeyCode::Esc, _) => return self.close_modal(),
             (KeyCode::Tab, _) => form.step(1),
@@ -1471,6 +1523,10 @@ fn is_busy(t: &Thread) -> bool {
     )
 }
 
+fn config_changed() -> Option<SystemTime> {
+    std::fs::metadata(config::path()).ok()?.modified().ok()
+}
+
 /// tmux would start in another folder without a word.
 fn check_folder(dir: &str) -> Result<()> {
     if !Path::new(dir).is_dir() {
@@ -1514,6 +1570,13 @@ fn pick(key: KeyEvent, at: usize, len: usize) -> Option<usize> {
 /// The next index in a list that wraps around.
 fn step(at: usize, by: isize, len: usize) -> usize {
     (at as isize + by).rem_euclid(len as isize) as usize
+}
+
+/// The new thread's prompt, which wraps long lines.
+fn prompt_input() -> TextArea<'static> {
+    let mut area = input("");
+    area.set_wrap_mode(WrapMode::WordOrGlyph);
+    area
 }
 
 fn input(text: &str) -> TextArea<'static> {

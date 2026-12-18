@@ -151,6 +151,12 @@ impl Screen {
         self.fit()
     }
 
+    /// Change the sidebar's width, from the next poll.
+    pub fn set_width(&mut self, width: u16) {
+        self.width = width;
+        self.window_width = 0;
+    }
+
     /// Give the sidebar its width back, as tmux scales both sides when the window changes size.
     fn fit(&mut self) -> Result<()> {
         let out = tmux(&["display", "-p", "-t", &self.sidebar, "#{window_width}"])?;

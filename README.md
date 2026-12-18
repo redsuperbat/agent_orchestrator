@@ -27,6 +27,7 @@ Run `ao` inside tmux. Press `a` to add a project, then `n` to start a thread. Fo
 | `a` | Add a project |
 | `l` | Open lazygit in the thread's folder |
 | `e` | Run `$EDITOR` in the thread's folder, or an empty project's |
+| `c` | Edit ao's config in `$EDITOR` |
 | `t` | Open the thread's terminal, or go to it |
 | `p` | Open the thread's pull request in the browser |
 | `f` | Have the agent follow up, such as on its pull request |
@@ -44,6 +45,21 @@ Run `ao` inside tmux. Press `a` to add a project, then `n` to start a thread. Fo
 With `set -g mouse on` in your tmux config, the mouse works in the sidebar from any pane. Without it, only while the sidebar is focused.
 
 To get back from the agent to the sidebar, use your tmux keys for moving between panes. Or run `ao` in any other pane: there is only one sidebar, and a second `ao` takes you to it.
+
+### The prompt
+
+The prompt of a new thread wraps long lines and has basic Vim keys. It starts in insert mode, where `enter` starts the thread and `alt+enter` adds a line. `esc` goes to normal mode, and `esc` again cancels. In normal mode:
+
+| Keys | Action |
+| --- | --- |
+| `h j k l`, `w b e`, `0 ^ $`, `gg G` | Move |
+| `i a I A o O` | Insert |
+| `x X D C s S J r` | Edit |
+| `d c y` with `w b e 0 ^ $ h l`, or doubled | Delete, change, copy |
+| `d c y` with `i` or `a` and `w W ( b [ { B <` or a quote | The same with a text object, such as `ciw`, `di"` or `da(` |
+| `p P`, `u`, `ctrl+r` | Paste, undo, redo |
+| `v`, `V` | Select characters, or whole lines. Then move, `o` to the other end, `iw` or another text object, and `y d c p` |
+| `ctrl+v` | Select a block. Then `y d c r`, or `I` / `A` to type before or after it on each line when you press `esc` |
 
 ### Order
 
@@ -179,7 +195,7 @@ After you approve a command, its thread shows `!` until that command finishes: C
 
 ## Config
 
-Optional, in `~/.config/agent_orchestrator/config.toml`:
+Optional, in `~/.config/agent_orchestrator/config.toml`. Press `c` to edit it; changes count as soon as you save.
 
 ```toml
 claude = "claude"           # program to start

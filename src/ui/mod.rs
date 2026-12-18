@@ -3,7 +3,7 @@
 use crate::{
     app::{App, Archive, Field, Form, Import, Load, Modal, Row, Unarchive, snooze_options},
     db::{self, Group, Lifecycle, Status, Thread},
-    pr,
+    pr, vim,
 };
 use ratatui::{
     Frame,
@@ -31,6 +31,7 @@ const KEYS: &[(&str, &str)] = &[
     ("a", "add a project"),
     ("l", "lazygit"),
     ("e", "run $EDITOR in the folder"),
+    ("c", "edit ao's config in $EDITOR"),
     ("t", "open the thread's terminal, or go to it"),
     ("p", "open the thread's pull request in the browser"),
     ("f", "have the agent follow up, such as on its pull request"),
@@ -315,9 +316,9 @@ fn draw_help(f: &mut Frame, area: Rect) {
 
 fn draw_form(f: &mut Frame, area: Rect, app: &App, form: &Form) {
     let fields = form.fields();
-    let prompt_height = 6;
+    let prompt_height = 12;
     let height = prompt_height + fields.len() as u16 + 3;
-    let inner = popup(f, area, " New thread ", 84, height);
+    let inner = popup(f, area, " New thread ", 100, height);
     let mut y = 0;
     for field in fields {
         let active = form.field == field;
@@ -348,6 +349,10 @@ fn draw_form(f: &mut Frame, area: Rect, app: &App, form: &Form) {
             label.fg(DIM)
         };
         f.render_widget(label, left);
+        if active && field == Field::Prompt {
+            let mode = form.vim.mode.label().fg(DIM);
+            f.render_widget(mode, row(left, 1));
+        }
         let choice = |text: String| {
             if active {
                 Line::from(vec!["‹ ".blue(), text.into(), " ›".blue()])
@@ -361,11 +366,17 @@ fn draw_form(f: &mut Frame, area: Rect, app: &App, form: &Form) {
             } else if input.is_empty() {
                 f.render_widget(empty.fg(DIM), right);
             } else {
-                f.render_widget(Paragraph::new(input.lines().join("\n")), right);
+                let text = Paragraph::new(input.lines().join("\n"));
+                f.render_widget(text.wrap(Wrap { trim: false }), right);
             }
         };
         match field {
-            Field::Prompt => text(&form.prompt, "optional"),
+            Field::Prompt => {
+                text(&form.prompt, "optional");
+                if let Some(block) = form.vim.block(&form.prompt).filter(|_| active) {
+                    mark_block(f, right, &form.prompt, block);
+                }
+            }
             Field::Branch => text(&form.branch, "named after the prompt"),
             Field::Base => text(&form.base, ""),
             Field::Project => {
@@ -392,7 +403,21 @@ fn draw_form(f: &mut Frame, area: Rect, app: &App, form: &Form) {
         y += height + u16::from(field == Field::Prompt);
     }
     let bottom = row(inner, inner.height.saturating_sub(1));
-    let keys = "enter start · alt+enter new line · tab next field · ←→ change · esc cancel";
+    let keys = match (form.field, form.vim.mode) {
+        (Field::Prompt, vim::Mode::Insert) => {
+            "enter start · alt+enter new line · esc normal mode · tab next field"
+        }
+        (Field::Prompt, vim::Mode::Normal) => {
+            "enter start · i insert · esc cancel · tab next field"
+        }
+        (Field::Prompt, vim::Mode::VisualBlock) => {
+            "y copy · d delete · c change · I A insert on each line · esc stop selecting"
+        }
+        (Field::Prompt, vim::Mode::Visual | vim::Mode::VisualLine) => {
+            "y copy · d delete · c change · esc stop selecting"
+        }
+        _ => "enter start · tab next field · ←→ change · esc cancel",
+    };
     let line: Line = match &form.error {
         Some(e) => e.as_str().red().into(),
         None => keys.fg(DIM).into(),
@@ -526,6 +551,43 @@ fn popup(f: &mut Frame, area: Rect, title: &str, width: u16, height: u16) -> Rec
 }
 
 /// One line of an area; empty when it is too short.
+/// Mark a block selection, which the text area can't draw itself.
+fn mark_block(
+    f: &mut Frame,
+    area: Rect,
+    input: &ratatui_textarea::TextArea<'static>,
+    (top, bottom, left, right): (usize, usize, usize, usize),
+) {
+    let (scroll_row, scroll_col) = input.scroll_offset();
+    let at = |y: u16, x: u16| {
+        let row = usize::from(scroll_row) + usize::from(y);
+        let col = usize::from(scroll_col) + usize::from(x);
+        input.screen_to_data(row, col)
+    };
+    let mut previous = None;
+    for y in 0..area.height {
+        // Below the text, each row is its last one again.
+        let start = at(y, 0);
+        if previous == Some(start) {
+            break;
+        }
+        previous = Some(start);
+        for x in 0..area.width {
+            let here = at(y, x);
+            // Past the end of a line, every column is its end, so a character is where the next
+            // column is another one.
+            let (row, col) = (here.0, here.1);
+            if here != at(y, x + 1)
+                && (top..=bottom).contains(&row)
+                && (left..=right).contains(&col)
+            {
+                let cell = &mut f.buffer_mut()[(area.x + x, area.y + y)];
+                cell.set_style(Style::new().add_modifier(Modifier::REVERSED));
+            }
+        }
+    }
+}
+
 fn row(area: Rect, y: u16) -> Rect {
     Rect {
         y: area.y.saturating_add(y),

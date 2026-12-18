@@ -757,6 +757,138 @@ fn a_thread_can_use_chrome() {
 }
 
 #[test]
+fn the_prompt_has_vim_keys() {
+    let t = Tmux::start();
+    // Esc leaves insert mode, and then cancels.
+    t.keys(&["n"]);
+    t.sees("INSERT");
+    t.keys(&["Escape"]);
+    t.sees("NORMAL");
+    t.keys(&["Escape"]);
+    t.misses("New thread");
+
+    t.keys(&["n"]);
+    t.sees("INSERT");
+    t.type_text("fix the bug");
+    t.keys(&["Escape"]);
+    t.sees("NORMAL");
+    t.type_text("0cw");
+    t.sees("INSERT");
+    t.type_text("find");
+    t.keys(&["Escape"]);
+    t.sees("NORMAL");
+    t.sees("find the bug");
+    t.type_text("dd");
+    t.misses("find the bug");
+    t.type_text("u");
+    t.sees("find the bug");
+    t.keys(&["Enter"]);
+    t.agent_says("did find the bug");
+}
+
+#[test]
+fn the_prompt_has_vim_text_objects_and_visual_mode() {
+    let t = Tmux::start();
+    t.keys(&["n"]);
+    t.sees("INSERT");
+    t.type_text("fix (the old) \"bug\" now");
+    t.keys(&["Escape"]);
+    t.sees("NORMAL");
+    // On the bracket, then into the quotes after the cursor, then the last word with its blank.
+    t.type_text("0wci(");
+    t.sees("INSERT");
+    t.type_text("a new");
+    t.keys(&["Escape"]);
+    t.sees("NORMAL");
+    t.type_text("di\"");
+    t.sees("fix (a new) \"\" now");
+    t.type_text("$daw");
+    t.misses("now");
+    t.type_text("0ved");
+    t.misses("fix");
+    t.sees("(a new) \"\"");
+
+    t.type_text("ojust this");
+    t.sees("INSERT");
+    t.keys(&["Escape"]);
+    t.sees("NORMAL");
+    t.type_text("ggV");
+    t.sees("V-LINE");
+    t.type_text("d");
+    t.misses("a new");
+    t.keys(&["Enter"]);
+    t.agent_says("did just this");
+}
+
+#[test]
+fn the_prompt_has_a_block_mode() {
+    let t = Tmux::start();
+    t.keys(&["n"]);
+    t.sees("INSERT");
+    t.type_text("abc one");
+    t.keys(&["M-Enter"]);
+    t.type_text("abc two");
+    t.keys(&["M-Enter"]);
+    t.type_text("abc six");
+    t.keys(&["Escape"]);
+    t.sees("NORMAL");
+    t.type_text("gg0");
+    t.keys(&["C-v"]);
+    t.sees("V-BLOCK");
+    t.type_text("jjlld");
+    t.sees("NORMAL");
+    t.wait("block deleted", |left, _| {
+        !left.contains("abc") && in_order(left, &[" one", " two", " six"])
+    });
+    // Typed on the first line, for all of them.
+    t.keys(&["C-v"]);
+    t.sees("V-BLOCK");
+    t.type_text("jjI");
+    t.sees("INSERT");
+    t.type_text("x-");
+    t.keys(&["Escape"]);
+    t.sees("NORMAL");
+    t.wait("block insert", |left, _| {
+        in_order(left, &["x- one", "x- two", "x- six"])
+    });
+}
+
+#[test]
+fn a_block_keeps_its_column_on_short_lines() {
+    let t = Tmux::start();
+    t.keys(&["n"]);
+    t.sees("INSERT");
+    t.type_text("abcdef");
+    t.keys(&["M-Enter"]);
+    t.type_text("ab");
+    t.keys(&["M-Enter"]);
+    t.type_text("abcdef");
+    t.keys(&["Escape"]);
+    t.sees("NORMAL");
+    // Through the short line and out the other side, wide as on the first.
+    t.type_text("gg0l");
+    t.keys(&["C-v"]);
+    t.sees("V-BLOCK");
+    t.type_text("llljjd");
+    t.wait("block deleted", |left, _| {
+        in_order(left, &["Prompt    af ", "NORMAL    a ", "          af "])
+    });
+}
+
+#[test]
+fn a_long_prompt_wraps() {
+    let t = Tmux::start();
+    t.keys(&["n"]);
+    t.sees("New thread");
+    t.type_text(&format!("alpha {} omega", "word ".repeat(20).trim()));
+    // Without wrapping, the start would scroll out of sight.
+    t.wait("wrapped prompt", |left, _| {
+        let line = |word| left.lines().position(|l| l.contains(word));
+        matches!((line("alpha"), line("omega")), (Some(a), Some(o)) if o > a)
+    });
+}
+
+#[test]
 fn an_archived_thread_can_be_brought_back() {
     let t = Tmux::start();
     t.thread("beta");
@@ -1533,6 +1665,34 @@ fn an_editor_that_fails_shows_why() {
         let screen = t.run(&["capture-pane", "-p", "-t", "terminal:"]);
         screen.contains("no-such-editor") && screen.contains("Press enter to close.")
     });
+}
+
+#[test]
+fn the_config_opens_in_the_editor_and_counts_at_once() {
+    let t = Tmux::shell();
+    // Writes down what it opened, and changes the mode in it.
+    let (script, log) = (t.path("editor"), t.path("opened"));
+    let edit = format!("echo \"$PWD $*\" > '{log}'\necho 'mode = \"auto\"' >> \"$1\"\n");
+    std::fs::write(&script, edit).unwrap();
+    start_with_editor(&t, &format!("sh {script}"));
+    t.keys(&["c"]);
+    t.sees("Config reloaded");
+    let (home, file) = (t.path("home"), t.path("home/config.toml"));
+    assert_eq!(
+        std::fs::read_to_string(&log).unwrap(),
+        format!("{home} {file}\n")
+    );
+    t.keys(&["n"]);
+    t.sees("auto: asks about risky actions");
+}
+
+#[test]
+fn a_broken_config_keeps_the_last_good_one() {
+    let t = Tmux::start();
+    t.configure("mode = 3\n");
+    t.sees("config.toml: wanted string");
+    t.keys(&["n"]);
+    t.sees("bypass: never asks");
 }
 
 #[test]

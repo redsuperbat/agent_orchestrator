@@ -17,6 +17,7 @@ mod run;
 mod session;
 mod tmux;
 mod ui;
+mod vim;
 
 use clap::{Parser, Subcommand};
 use color_eyre::{Result, eyre::bail};

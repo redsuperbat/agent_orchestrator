@@ -52,7 +52,7 @@ impl Default for Config {
 
 impl Config {
     pub fn load() -> Result<Self> {
-        let path = config_dir().join("config.toml");
+        let path = path();
         match std::fs::read_to_string(&path) {
             Ok(text) => {
                 toml::from_str(&text).wrap_err_with(|| format!("reading {}", path.display()))
@@ -85,6 +85,11 @@ fn dir(xdg: &str, fallback: &str) -> PathBuf {
             .unwrap_or_else(|| home().join(fallback))
             .join(APP)
     })
+}
+
+/// Where the config file goes, whether or not there is one.
+pub fn path() -> PathBuf {
+    config_dir().join("config.toml")
 }
 
 pub fn config_dir() -> PathBuf {
