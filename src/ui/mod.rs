@@ -1,7 +1,9 @@
 //! Drawing the sidebar and its dialogs.
 
 use crate::{
-    app::{App, Archive, Field, Form, Import, Load, Modal, Row, Unarchive, snooze_options},
+    app::{
+        App, Archive, CopyList, Field, Form, Import, Load, Modal, Row, Unarchive, snooze_options,
+    },
     db::{self, Group, Lifecycle, Status, Thread},
     pr, vim,
 };
@@ -41,6 +43,7 @@ const KEYS: &[(&str, &str)] = &[
     ("E", "edit the name"),
     ("s", "settle: done with it; again to undo"),
     ("z", "snooze; again to wake"),
+    ("y", "copy the thread's id, name, branch, folder…"),
     ("v", "list snoozed and settled threads too"),
     ("/", "search titles, branches, projects and prompts"),
     ("d", "archive the thread, or remove an empty project"),
@@ -65,6 +68,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         Some(Modal::Import(i)) => draw_import(f, area, app, i),
         Some(Modal::Archive(a)) => draw_archive(f, area, a),
         Some(Modal::Unarchive(u)) => draw_unarchive(f, area, app, u),
+        Some(Modal::Copy(c)) => draw_copy(f, area, app, c),
         _ => {}
     }
 }
@@ -442,7 +446,7 @@ fn draw_import(f: &mut Frame, area: Rect, app: &App, import: &Import) {
             let name = std::path::Path::new(&s.cwd).file_name();
             name.unwrap_or_default().to_string_lossy().into_owned()
         };
-        (s.updated_at, s.title.as_str(), folder)
+        (ago(db::now() - s.updated_at), s.title.as_str(), folder)
     });
     let title = format!(" Import a Claude session into {} ", import.project.name);
     let keys = "type to search · ↑↓ select · enter import · esc cancel";
@@ -465,14 +469,39 @@ fn draw_unarchive(f: &mut Frame, area: Rect, app: &App, list: &Unarchive) {
         Some(_) => "".into(),
     };
     let choices = list.matches();
-    let choices = choices.map(|t| (t.updated_at, t.title.as_str(), app.place(t)));
+    let now = db::now();
+    let choices = choices.map(|t| (ago(now - t.updated_at), t.title.as_str(), app.place(t)));
     let keys = "type to search · ↑↓ select · enter bring back · esc cancel";
     let keys = hint(app, keys);
     let title = " Archived threads ";
     draw_picker(f, area, title, &list.filter, note, choices, list.at, keys);
 }
 
-/// Draw a list that is searched by typing. Each choice has a time, a name, and where it belongs.
+fn draw_copy(f: &mut Frame, area: Rect, app: &App, list: &CopyList) {
+    let note = match list.matches().next() {
+        None => "No matches".fg(DIM),
+        Some(_) => "".into(),
+    };
+    let width = list.matches().map(|(label, _)| label.len()).max();
+    let width = width.unwrap_or(0);
+    let choices = list.matches();
+    let choices =
+        choices.map(|(label, text)| (format!("{label:<width$}"), text.as_str(), "".into()));
+    let keys = hint(app, "type to search · ↑↓ select · enter copy · esc cancel");
+    draw_picker(
+        f,
+        area,
+        " Copy ",
+        &list.filter,
+        note,
+        choices,
+        list.at,
+        keys,
+    );
+}
+
+/// Draw a list that is searched by typing. Each choice has a short note before it, such as how
+/// old it is, a name, and where it belongs.
 #[allow(clippy::too_many_arguments)]
 fn draw_picker<'a>(
     f: &mut Frame,
@@ -480,7 +509,7 @@ fn draw_picker<'a>(
     title: &str,
     filter: &ratatui_textarea::TextArea<'static>,
     note: Span,
-    choices: impl Iterator<Item = (i64, &'a str, String)>,
+    choices: impl Iterator<Item = (String, &'a str, String)>,
     at: usize,
     keys: Line,
 ) {
@@ -496,21 +525,21 @@ fn draw_picker<'a>(
     draw_input(f, search, "search: ", filter);
     f.render_widget(keys, bottom);
     f.render_widget(note, list);
-    let now = db::now();
     let height = list.height as usize;
     let top = (at + 1).saturating_sub(height);
-    for (i, (time, name, place)) in choices.enumerate().skip(top).take(height) {
+    for (i, (before, name, place)) in choices.enumerate().skip(top).take(height) {
         let row = row(list, (i - top) as u16);
         let width = row.width as usize;
         let place = match place.as_str() {
             "" => String::new(),
             place => format!("  {}", shorten(place, width / 3)),
         };
-        let room = width.saturating_sub(6 + title_width(&place));
+        let before = format!("{before:>4}  ");
+        let room = width.saturating_sub(title_width(&before) + title_width(&place));
         let name = shorten(name, room);
         let pad = room.saturating_sub(title_width(&name));
         let line = Line::from(vec![
-            format!("{:>4}  ", ago(now - time)).fg(DIM),
+            before.fg(DIM),
             name.into(),
             " ".repeat(pad).into(),
             place.fg(DIM),

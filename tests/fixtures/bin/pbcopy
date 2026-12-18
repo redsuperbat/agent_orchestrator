@@ -1,0 +1,3 @@
+#!/bin/sh
+# Stands in for the system's clipboard, so the tests leave the real one alone.
+cat > "$AO_HOME/clipboard"

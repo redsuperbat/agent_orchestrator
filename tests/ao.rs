@@ -56,8 +56,10 @@ impl Tmux {
         t
     }
 
+    /// Start ao, with a stand-in for the system's clipboard so that the real one is left alone.
     fn open(&self) {
-        self.keys(&[AO, "Enter"]);
+        let bin = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/bin");
+        self.keys(&[&format!("PATH={}:$PATH {AO}", bin.display()), "Enter"]);
         self.sees("? keys");
     }
 
@@ -603,6 +605,37 @@ fn a_snoozed_thread_wakes_when_it_is_done() {
     t.misses("wait alpha");
     t.write("go", b"");
     t.sees("✓ wait alpha");
+}
+
+#[test]
+fn y_copies_what_the_thread_is_known_by() {
+    let t = Tmux::start();
+    t.begin_in_worktree("alpha");
+    t.agent_says("did alpha");
+    let clipboard = || std::fs::read_to_string(t.path("home/clipboard")).unwrap();
+    // The thread id comes first, then its name and branch.
+    t.keys(&["y"]);
+    t.sees("enter copy");
+    t.sees("project folder");
+    t.keys(&["Down", "Down", "Enter"]);
+    t.sees("Copied the branch");
+    assert!(clipboard().starts_with("alpha"), "{}", clipboard());
+    assert_eq!(t.run(&["show-buffer"]), clipboard());
+    t.keys(&["y", "Down", "Down", "Up", "Enter"]);
+    t.sees("Copied the name");
+    assert_eq!(clipboard(), "alpha");
+    // Typing finds one.
+    t.keys(&["y"]);
+    t.sees("enter copy");
+    t.type_text("projfold");
+    t.misses("thread id");
+    t.keys(&["Enter"]);
+    t.sees("Copied the project folder");
+    assert_eq!(clipboard(), t.path("repo"));
+    t.keys(&["y"]);
+    t.sees("enter copy");
+    t.keys(&["Escape"]);
+    t.misses("enter copy");
 }
 
 #[test]

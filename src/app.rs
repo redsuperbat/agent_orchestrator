@@ -1,7 +1,7 @@
 //! The sidebar's state, and what its keys do.
 
 use crate::{
-    archive, claude,
+    archive, claude, clipboard,
     config::{self, Config},
     db::{self, Db, Lifecycle, Mode, Project, Status, Thread},
     follow_up, fuzzy, git,
@@ -67,6 +67,7 @@ pub enum Modal {
     Rename(TextArea<'static>),
     AddProject(TextArea<'static>),
     Snooze,
+    Copy(Box<CopyList>),
     NewThread(Box<Form>),
     Import(Box<Import>),
     Archive(Box<Archive>),
@@ -84,6 +85,30 @@ pub struct Archive {
     pub thread: Thread,
     /// Its worktree is removed until it comes back.
     pub frees_worktree: bool,
+}
+
+/// What there is to copy about the selected thread or project.
+pub struct CopyList {
+    /// Labels and texts.
+    options: Vec<(&'static str, String)>,
+    /// What each of them is found by.
+    texts: Vec<fuzzy::Text>,
+    pub filter: TextArea<'static>,
+    /// The options that match the filter, best first.
+    found: Vec<usize>,
+    /// The selected one, among those.
+    pub at: usize,
+}
+
+impl CopyList {
+    pub fn matches(&self) -> impl Iterator<Item = &(&'static str, String)> {
+        self.found.iter().map(|i| &self.options[*i])
+    }
+
+    fn search(&mut self) {
+        self.found = fuzzy::search(&self.texts, &text(&self.filter));
+        self.at = 0;
+    }
 }
 
 /// The list of archived threads to bring one back from.
@@ -690,6 +715,7 @@ impl App {
                 match &mut self.modal {
                     Some(Modal::Import(i)) => i.at = 0,
                     Some(Modal::Unarchive(u)) => u.search(),
+                    Some(Modal::Copy(c)) => c.search(),
                     _ => {}
                 }
                 Ok(())
@@ -721,12 +747,14 @@ impl App {
                 Ok(())
             }
             // Terminals turn the wheel into these keys for programs that don't take the mouse.
-            (Some(Modal::Import(_) | Modal::Unarchive(_)), MouseEventKind::ScrollDown) => {
-                self.handle_key(KeyCode::Down.into())
-            }
-            (Some(Modal::Import(_) | Modal::Unarchive(_)), MouseEventKind::ScrollUp) => {
-                self.handle_key(KeyCode::Up.into())
-            }
+            (
+                Some(Modal::Import(_) | Modal::Unarchive(_) | Modal::Copy(_)),
+                MouseEventKind::ScrollDown,
+            ) => self.handle_key(KeyCode::Down.into()),
+            (
+                Some(Modal::Import(_) | Modal::Unarchive(_) | Modal::Copy(_)),
+                MouseEventKind::ScrollUp,
+            ) => self.handle_key(KeyCode::Up.into()),
             _ => Ok(()),
         }
     }
@@ -742,6 +770,7 @@ impl App {
             },
             Modal::Import(i) => Some(&mut i.filter),
             Modal::Unarchive(u) => Some(&mut u.filter),
+            Modal::Copy(c) => Some(&mut c.filter),
             _ => None,
         }
     }
@@ -776,6 +805,7 @@ impl App {
             Some(Modal::Rename(_)) => self.rename_key(key),
             Some(Modal::AddProject(_)) => self.project_key(key),
             Some(Modal::Snooze) => self.snooze_key(key),
+            Some(Modal::Copy(_)) => self.copy_key(key),
             Some(Modal::NewThread(_)) => self.form_key(key),
             Some(Modal::Import(_)) => self.import_key(key),
             Some(Modal::Archive(_)) => self.archive_key(key),
@@ -833,6 +863,7 @@ impl App {
                     self.open(Modal::Snooze)?;
                 }
             }
+            KeyCode::Char('y') => self.copy()?,
             KeyCode::Char('v') => {
                 self.show_all = !self.show_all;
                 self.refresh()?;
@@ -1085,6 +1116,88 @@ impl App {
             self.refresh()?;
         }
         Ok(())
+    }
+
+    /// Label and text of what there is to copy about the selected thread or project.
+    fn copy_options(&self) -> Vec<(&'static str, String)> {
+        let project = |id: i64| self.projects.iter().find(|p| p.id == id);
+        let mut options = Vec::new();
+        let (thread, project) = match &self.selected {
+            Some(Sel::Thread(_)) => match self.selected_thread() {
+                Some(t) => (Some(t), project(t.project_id)),
+                None => return options,
+            },
+            Some(Sel::Project(id)) => (None, project(*id)),
+            None => return options,
+        };
+        if let Some(t) = thread {
+            options.push(("thread id", t.id.clone()));
+            options.push(("name", t.title.clone()));
+            if let Some(branch) = &t.branch {
+                options.push(("branch", branch.clone()));
+            }
+        }
+        if let Some(p) = project.filter(|p| p.id != self.scratch) {
+            options.push(("project", p.name.clone()));
+            options.push(("project folder", p.path.clone()));
+        }
+        if let Some(t) = thread {
+            options.push(("folder", t.cwd.clone()));
+            if let Some(session) = &t.session_id {
+                options.push(("session id", session.clone()));
+            }
+            if let Some(url) = &t.pr_url {
+                options.push(("pull request", url.clone()));
+            }
+        }
+        options
+    }
+
+    fn copy(&mut self) -> Result<()> {
+        let options = self.copy_options();
+        if options.is_empty() {
+            bail!("nothing selected");
+        }
+        let texts = options
+            .iter()
+            .map(|(label, text)| fuzzy::Text::new(label, text));
+        let mut list = CopyList {
+            texts: texts.collect(),
+            options,
+            filter: input(""),
+            found: Vec::new(),
+            at: 0,
+        };
+        list.search();
+        self.open(Modal::Copy(Box::new(list)))
+    }
+
+    fn copy_key(&mut self, key: KeyEvent) -> Result<()> {
+        let Some(Modal::Copy(c)) = &mut self.modal else {
+            return Ok(());
+        };
+        if let Some(at) = pick(key, c.at, c.found.len()) {
+            c.at = at;
+            return Ok(());
+        }
+        match key.code {
+            KeyCode::Esc => self.close_modal(),
+            KeyCode::Enter => {
+                let Some((label, text)) = c.matches().nth(c.at).cloned() else {
+                    return Ok(());
+                };
+                self.close_modal()?;
+                clipboard::copy(&text)?;
+                self.say(format!("Copied the {label}"));
+                Ok(())
+            }
+            _ => {
+                if c.filter.input(key) {
+                    c.search();
+                }
+                Ok(())
+            }
+        }
     }
 
     fn search_key(&mut self, key: KeyEvent) -> Result<()> {

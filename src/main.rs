@@ -2,6 +2,7 @@ mod app;
 mod archive;
 mod card;
 mod claude;
+mod clipboard;
 mod config;
 mod db;
 mod delete;
