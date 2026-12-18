@@ -134,6 +134,8 @@ pub struct Form {
     pub branch: TextArea<'static>,
     pub base: TextArea<'static>,
     pub error: Option<String>,
+    /// The project the prompt is kept in as a draft, and the prompt as kept.
+    kept: (i64, String),
 }
 
 impl Form {
@@ -1173,12 +1175,46 @@ impl App {
             branch: input(""),
             base: input(""),
             error: None,
+            kept: (self.projects[project].id, String::new()),
         };
         form.set_project(project, &self.projects);
+        // What was written here before and never started.
+        let draft = self.db.draft(form.kept.0)?;
+        form.prompt.insert_str(&draft);
+        form.kept.1 = draft;
         self.open(Modal::NewThread(Box::new(form)))
     }
 
     fn form_key(&mut self, key: KeyEvent) -> Result<()> {
+        self.edit_form(key)?;
+        self.keep_draft()
+    }
+
+    /// Keep the prompt as a draft in the form's project, so closing ao doesn't lose it. When the
+    /// project changes, the draft goes along.
+    fn keep_draft(&mut self) -> Result<()> {
+        let Some(Modal::NewThread(form)) = &mut self.modal else {
+            return Ok(());
+        };
+        let project = self.projects[form.project].id;
+        let text = form.prompt.lines().join("\n");
+        if project != form.kept.0 && text.trim().is_empty() {
+            // Nothing to bring along, and the other project's draft stays.
+            form.kept = (project, text);
+            return Ok(());
+        }
+        if (project, &text) == (form.kept.0, &form.kept.1) {
+            return Ok(());
+        }
+        if project != form.kept.0 {
+            self.db.set_draft(form.kept.0, "")?;
+        }
+        self.db.set_draft(project, &text)?;
+        form.kept = (project, text);
+        Ok(())
+    }
+
+    fn edit_form(&mut self, key: KeyEvent) -> Result<()> {
         let Some(Modal::NewThread(form)) = &mut self.modal else {
             return Ok(());
         };
@@ -1249,6 +1285,7 @@ impl App {
                 }),
             },
         )?;
+        self.db.set_draft(project.id, "")?;
         self.close_modal()?;
         self.selected = Some(Sel::Thread(t.id.clone()));
         self.launch(&t)?;

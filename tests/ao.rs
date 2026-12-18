@@ -787,6 +787,48 @@ fn the_prompt_has_vim_keys() {
 }
 
 #[test]
+fn an_unstarted_prompt_is_kept_per_project() {
+    let t = Tmux::start();
+    t.keys(&["n"]);
+    t.sees("INSERT");
+    t.type_text("half a thought");
+    t.keys(&["Escape"]);
+    t.sees("NORMAL");
+    t.keys(&["Escape"]);
+    t.misses("New thread");
+
+    // Not in another project.
+    t.keys(&["N"]);
+    t.sees("New thread");
+    t.misses("half a thought");
+    t.keys(&["Escape"]);
+    t.sees("NORMAL");
+    t.keys(&["Escape"]);
+    t.misses("New thread");
+
+    // Not even when ao is killed.
+    let shell = t.run(&["display", "-p", "-t", "main:0.0", "#{pane_pid}"]);
+    let killed = Command::new("pkill").args(["-KILL", "-P", &shell]).status();
+    assert!(killed.unwrap().success());
+    std::thread::sleep(Duration::from_millis(300));
+    t.keys(&["stty sane; clear", "Enter"]);
+    t.open();
+    t.keys(&["n"]);
+    t.sees("half a thought");
+    t.type_text(" finished");
+    t.keys(&["Enter"]);
+    t.agent_says("did half a thought finished");
+
+    // Starting it is the end of it.
+    t.keys(&["n"]);
+    t.sees("INSERT");
+    t.type_text("next");
+    t.keys(&["Enter"]);
+    t.agent_says("did next");
+    t.wait("a fresh prompt", |_, right| !right.contains("thought"));
+}
+
+#[test]
 fn the_prompt_has_vim_text_objects_and_visual_mode() {
     let t = Tmux::start();
     t.keys(&["n"]);

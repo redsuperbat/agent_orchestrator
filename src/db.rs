@@ -304,8 +304,11 @@ CREATE TABLE follow_ups (
 ALTER TABLE threads ADD COLUMN auto_follow_ups INTEGER NOT NULL DEFAULT 0;
 ";
 
+/// The new thread prompt the user is writing for each project, until they start the thread.
+const DRAFT: &str = "ALTER TABLE projects ADD COLUMN draft TEXT;";
+
 /// One entry per schema version; append, never edit.
-const MIGRATIONS: &[&str] = &[SCHEMA, NAMED_AT, CHROME, PR_URL, FOLLOW_UPS];
+const MIGRATIONS: &[&str] = &[SCHEMA, NAMED_AT, CHROME, PR_URL, FOLLOW_UPS, DRAFT];
 
 /// Follow-ups that are done with and kept, per thread and source. Older ones are of commits long
 /// gone, and the like.
@@ -423,6 +426,29 @@ impl Db {
             .query_row("SELECT id FROM projects WHERE path = ?", [path], |r| {
                 r.get(0)
             })?)
+    }
+
+    /// The new thread prompt left unstarted in the project, or empty.
+    pub fn draft(&self, project_id: i64) -> Result<String> {
+        let draft: Option<Option<String>> = self
+            .0
+            .query_row(
+                "SELECT draft FROM projects WHERE id = ?",
+                [project_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(draft.flatten().unwrap_or_default())
+    }
+
+    /// Keep the prompt for later; an empty one is forgotten.
+    pub fn set_draft(&self, project_id: i64, draft: &str) -> Result<()> {
+        let draft = Some(draft).filter(|d| !d.trim().is_empty());
+        self.0.execute(
+            "UPDATE projects SET draft = ? WHERE id = ?",
+            params![draft, project_id],
+        )?;
+        Ok(())
     }
 
     /// Fails while the project still has threads.
