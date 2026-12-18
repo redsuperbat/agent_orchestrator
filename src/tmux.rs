@@ -330,9 +330,13 @@ impl Screen {
 
     /// Run a program in a popup over the window. Returns right away.
     pub fn popup(&self, cwd: &str, program: &[&str]) -> Result<()> {
+        // tmux sets SHELL to the default shell in panes, but popups get the server's, which can
+        // be anything. Programs such as an editor start their jobs with it.
+        let shell = tmux(&["show", "-gv", "default-shell"])?;
+        let shell = format!("SHELL={shell}");
         let mut child = Command::new("tmux")
             .args(["display-popup", "-E", "-w", "95%", "-h", "95%"])
-            .args(["-t", &self.sidebar, "-d", cwd])
+            .args(["-t", &self.sidebar, "-d", cwd, "-e", &shell])
             .args(program)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
