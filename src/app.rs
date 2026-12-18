@@ -8,9 +8,10 @@ use crate::{
     new::{self, New, Worktree},
     pr,
     session::{self, Session},
+    slash,
     tmux::Screen,
     ui,
-    vim::Vim,
+    vim::{self, Vim},
 };
 use color_eyre::{
     Result,
@@ -27,7 +28,7 @@ use ratatui::{
         execute,
     },
 };
-use ratatui_textarea::{TextArea, WrapMode};
+use ratatui_textarea::{CursorMove, TextArea, WrapMode};
 use std::{
     collections::{HashMap, HashSet},
     io::Write,
@@ -161,6 +162,11 @@ pub struct Form {
     pub error: Option<String>,
     /// The project the prompt is kept in as a draft, and the prompt as kept.
     kept: (i64, String),
+    /// The skills and commands the project's sessions can run, and what they are found by.
+    commands: Vec<slash::Command>,
+    texts: Vec<fuzzy::Text>,
+    /// The command chosen in the menu, and what was typed when it was.
+    picked: (String, usize),
 }
 
 impl Form {
@@ -188,6 +194,54 @@ impl Form {
         let base = git::toplevel(path).map(|_| new::base(path));
         self.worktree = base.is_some().then(|| self.worktree.unwrap_or(false));
         self.base = input(&base.unwrap_or_default());
+        self.commands = slash::find(Path::new(path));
+        let texts = self
+            .commands
+            .iter()
+            .map(|c| fuzzy::Text::new(&c.name, &c.about));
+        self.texts = texts.collect();
+    }
+
+    /// What follows the `/` at the start of the prompt, as Claude Code would offer to complete it:
+    /// while typing in that word.
+    fn typed_command(&self) -> Option<String> {
+        if self.field != Field::Prompt || self.vim.mode != vim::Mode::Insert {
+            return None;
+        }
+        let cursor = self.prompt.cursor();
+        let (row, col) = (cursor.0, cursor.1);
+        let typed: String = self.prompt.lines()[0].chars().take(col).collect();
+        let word = typed.strip_prefix('/').filter(|_| row == 0)?;
+        (!word.contains(char::is_whitespace)).then(|| word.to_string())
+    }
+
+    /// The skills and commands that match what is typed after the `/`, best first, and the chosen
+    /// one among them. None when there is no menu to show.
+    pub fn menu(&self) -> Option<(Vec<&slash::Command>, usize)> {
+        let typed = self.typed_command()?;
+        let found = fuzzy::search(&self.texts, &typed);
+        let last = found.len().checked_sub(1)?;
+        let at = if self.picked.0 == typed {
+            self.picked.1.min(last)
+        } else {
+            0
+        };
+        Some((found.iter().map(|i| &self.commands[*i]).collect(), at))
+    }
+
+    /// Put the command in place of the word at the start of the prompt.
+    fn complete(&mut self, name: &str) {
+        let line = &self.prompt.lines()[0];
+        let word = line.find(char::is_whitespace).unwrap_or(line.len());
+        let (chars, spaced) = (line[..word].chars().count(), word < line.len());
+        self.prompt.move_cursor(CursorMove::Jump(0, 0));
+        self.prompt.delete_str(chars);
+        self.prompt.insert_str(format!("/{name}"));
+        if spaced {
+            self.prompt.move_cursor(CursorMove::Forward);
+        } else {
+            self.prompt.insert_char(' ');
+        }
     }
 }
 
@@ -1289,6 +1343,9 @@ impl App {
             base: input(""),
             error: None,
             kept: (self.projects[project].id, String::new()),
+            commands: Vec::new(),
+            texts: Vec::new(),
+            picked: (String::new(), 0),
         };
         form.set_project(project, &self.projects);
         // What was written here before and never started.
@@ -1341,6 +1398,24 @@ impl App {
             KeyCode::Right | KeyCode::Char(' ') => 1,
             _ => 0,
         };
+        if !new_line && let Some((found, at)) = form.menu() {
+            let (name, len) = (found[at].name.clone(), found.len());
+            let typed = form.typed_command().unwrap_or_default();
+            match key.code {
+                KeyCode::Up | KeyCode::Down => {
+                    let by = if key.code == KeyCode::Up { -1 } else { 1 };
+                    form.picked = (typed, step(at, by, len));
+                    return Ok(());
+                }
+                KeyCode::Tab => {
+                    form.complete(&name);
+                    return Ok(());
+                }
+                // Then it starts, as Claude Code runs it.
+                KeyCode::Enter => form.complete(&name),
+                _ => {}
+            }
+        }
         if form.field == Field::Prompt && !new_line && form.vim.key(key, &mut form.prompt) {
             return Ok(());
         }

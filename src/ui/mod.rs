@@ -380,6 +380,7 @@ fn draw_form(f: &mut Frame, area: Rect, app: &App, form: &Form) {
                 if let Some(block) = form.vim.block(&form.prompt).filter(|_| active) {
                     mark_block(f, right, &form.prompt, block);
                 }
+                draw_menu(f, right, form);
             }
             Field::Branch => text(&form.branch, "named after the prompt"),
             Field::Base => text(&form.base, ""),
@@ -408,6 +409,7 @@ fn draw_form(f: &mut Frame, area: Rect, app: &App, form: &Form) {
     }
     let bottom = row(inner, inner.height.saturating_sub(1));
     let keys = match (form.field, form.vim.mode) {
+        _ if form.menu().is_some() => "tab complete · enter start · ↑↓ choose · esc normal mode",
         (Field::Prompt, vim::Mode::Insert) => {
             "enter start · alt+enter new line · esc normal mode · tab next field"
         }
@@ -427,6 +429,38 @@ fn draw_form(f: &mut Frame, area: Rect, app: &App, form: &Form) {
         None => keys.fg(DIM).into(),
     };
     f.render_widget(line, bottom);
+}
+
+/// The skills and commands that complete what is typed after a `/`, under the prompt's first line.
+fn draw_menu(f: &mut Frame, prompt: Rect, form: &Form) {
+    let Some((found, at)) = form.menu() else {
+        return;
+    };
+    let rows = found
+        .len()
+        .min(8)
+        .min(prompt.height.saturating_sub(1).into());
+    let area = Rect {
+        y: prompt.y + 1,
+        height: rows as u16,
+        ..prompt
+    };
+    f.render_widget(Clear, area);
+    let top = (at + 1).saturating_sub(rows);
+    let shown = &found[top..top + rows];
+    let names = shown.iter().map(|c| title_width(&c.name) + 1).max();
+    let name_width = names.unwrap_or(0).min(40);
+    let width = usize::from(area.width);
+    for (i, c) in shown.iter().enumerate() {
+        let name = shorten(&format!("/{}", c.name), name_width);
+        let name = format!("{name:<name_width$}  ");
+        let about = shorten(&c.about, width.saturating_sub(title_width(&name)));
+        let mut line = Line::from(vec![name.blue(), about.fg(DIM)]);
+        if top + i == at {
+            line = line.bg(SELECTED);
+        }
+        f.render_widget(line, row(area, i as u16));
+    }
 }
 
 fn draw_import(f: &mut Frame, area: Rect, app: &App, import: &Import) {

@@ -790,6 +790,89 @@ fn a_thread_can_use_chrome() {
 }
 
 #[test]
+fn the_prompt_completes_skills_and_commands() {
+    let t = Tmux::start();
+    let file = |path: &str, text: &str| {
+        let path = Path::new(&t.path("")).join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    };
+    file(
+        "claude/skills/ship/SKILL.md",
+        "---\nname: ship\ndescription: Merge it when it is green\n---\nShip it.\n",
+    );
+    file(
+        "claude/skills/quiet/SKILL.md",
+        "---\nname: quiet\nuser-invocable: false\n---\n",
+    );
+    file(
+        "repo/.claude/commands/tidy/review-all.md",
+        "# Review every file\n",
+    );
+    file("tools/.claude-plugin/plugin.json", r#"{"name": "tools"}"#);
+    file(
+        "tools/skills/lint/SKILL.md",
+        "---\ndescription: >\n  Lint the\n  code\n---\n",
+    );
+    file("off/skills/gone/SKILL.md", "---\nname: gone\n---\n");
+    let installed = format!(
+        r#"{{"plugins": {{"tools@m": [{{"scope": "user", "installPath": "{}"}}],
+        "off@m": [{{"scope": "user", "installPath": "{}"}}]}}}}"#,
+        t.path("tools"),
+        t.path("off"),
+    );
+    file("claude/plugins/installed_plugins.json", &installed);
+    file(
+        "claude/settings.json",
+        r#"{"enabledPlugins": {"off@m": false}}"#,
+    );
+
+    // A / at the start offers them all, with what they do.
+    t.keys(&["n"]);
+    t.sees("INSERT");
+    t.type_text("/");
+    t.sees("/review-all");
+    t.sees("Review every file");
+    t.sees("Merge it when it is green");
+    t.sees("/tools:lint");
+    t.sees("Lint the code");
+    t.sees("tab complete");
+    let screen = t.run(&["capture-pane", "-p", "-t", "main:0.0"]);
+    assert!(
+        !screen.contains("quiet") && !screen.contains("gone"),
+        "{screen}"
+    );
+
+    // Typing narrows them, and tab completes the one chosen.
+    t.type_text("sh");
+    t.misses("/review-all");
+    t.keys(&["Tab"]);
+    t.misses("Merge it when it is green");
+    t.type_text("now");
+    t.keys(&["Enter"]);
+    t.agent_says("did /ship now");
+
+    // Enter completes the chosen one and starts it.
+    t.keys(&["n"]);
+    t.sees("INSERT");
+    t.type_text("/");
+    t.sees("/tools:lint");
+    t.keys(&["Down", "Down"]);
+    t.keys(&["Enter"]);
+    t.agent_says("did /tools:lint");
+
+    // Not past the command, nor in normal mode.
+    t.keys(&["n"]);
+    t.sees("INSERT");
+    t.type_text("/ship ");
+    t.misses("Merge it when it is green");
+    t.keys(&["BSpace"]);
+    t.sees("Merge it when it is green");
+    t.keys(&["Escape"]);
+    t.misses("Merge it when it is green");
+}
+
+#[test]
 fn the_prompt_has_vim_keys() {
     let t = Tmux::start();
     // Esc leaves insert mode, and then cancels.

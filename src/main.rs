@@ -16,6 +16,7 @@ mod pr;
 mod resume;
 mod run;
 mod session;
+mod slash;
 mod tmux;
 mod ui;
 mod vim;
