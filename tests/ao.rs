@@ -368,6 +368,29 @@ fn agents_survive_switching_and_quitting() {
 }
 
 #[test]
+fn opening_starts_every_agent_that_is_not_running() {
+    let t = Tmux::start();
+    t.thread("gamma");
+    t.archive("gamma");
+    t.thread("beta");
+    t.keys(&["x"]);
+    t.sees("○ beta");
+    t.thread("alpha");
+
+    // As when the tmux server restarted: the agents are gone, and nobody saw them go.
+    t.keys(&["q"]);
+    t.wait("sidebar gone", |_, _| t.panes() == 1);
+    t.run(&["kill-session", "-t", "=ao-agents"]);
+    t.open();
+    t.wait("both running", |left, _| {
+        left.contains("● alpha") && left.contains("● beta")
+    });
+    t.agent_says("fake resume");
+    let agents = t.run(&["list-panes", "-a", "-F", "#{@ao_thread}"]);
+    assert_eq!(agents.lines().filter(|l| !l.is_empty()).count(), 2);
+}
+
+#[test]
 fn a_killed_sidebar_recovers() {
     let t = Tmux::start();
     t.thread("alpha");

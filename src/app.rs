@@ -301,8 +301,31 @@ impl App {
             quit: false,
         };
         app.poll()?;
+        app.start_stopped()?;
         app.needing = app.needing_now();
         Ok(app)
+    }
+
+    /// Start every agent that isn't running, unless its thread is archived: after the tmux server
+    /// restarted, none are.
+    fn start_stopped(&mut self) -> Result<()> {
+        let size = self.screen.agent_size()?;
+        let stopped: Vec<Thread> = self
+            .threads
+            .iter()
+            .filter(|t| t.lifecycle != Lifecycle::Archived && t.pane_id.is_none())
+            .cloned()
+            .collect();
+        let failed: Vec<String> = stopped
+            .iter()
+            .filter_map(|t| new::launch(&self.db, t, &size).err().map(|e| (t, e)))
+            .map(|(t, e)| format!("could not start \"{}\": {e:#}", t.title))
+            .collect();
+        self.refresh()?;
+        if !failed.is_empty() {
+            self.fail(&eyre!("{}", failed.join("; ")));
+        }
+        Ok(())
     }
 
     pub fn run(&mut self, terminal: &mut DefaultTerminal) -> Result<()> {
