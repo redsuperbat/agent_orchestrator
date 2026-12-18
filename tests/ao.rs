@@ -1865,6 +1865,145 @@ fn without_github_the_pull_request_is_still_listed() {
     assert_eq!(color(&t, "#12"), Some(8));
 }
 
+/// What GitHub says about one pull request by the user, "me": its last commit, how that
+/// commit's checks went, whether it conflicts, and its reviews by who wrote them.
+fn pull_request(commit: &str, checks: &str, mergeable: &str, reviews: &[(&str, &str)]) -> String {
+    let merge = if mergeable == "CONFLICTING" {
+        "DIRTY"
+    } else {
+        "BLOCKED"
+    };
+    let reviews: Vec<String> = reviews
+        .iter()
+        .map(|(id, by)| format!(r#"{{"id":"{id}","author":{{"login":"{by}"}}}}"#))
+        .collect();
+    format!(
+        r#"{{"data":{{"viewer":{{"login":"me"}},"p0":{{"state":"OPEN","isDraft":false,"mergeable":"{mergeable}","mergeStateStatus":"{merge}","author":{{"login":"me"}},"commits":{{"nodes":[{{"commit":{{"oid":"{commit}","statusCheckRollup":{{"state":"{checks}"}}}}}}]}},"reviews":{{"nodes":[{}]}}}}}}}}"#,
+        reviews.join(",")
+    )
+}
+
+/// Leave following up to the user, from the next time the sidebar opens.
+fn manual_follow_up(t: &Tmux) {
+    let file = t.path("home/config.toml");
+    let config = std::fs::read_to_string(&file).unwrap();
+    std::fs::write(file, config + "auto_follow_up = false\n").unwrap();
+}
+
+/// Quit and open the sidebar again, which asks GitHub right away.
+fn reopen(t: &Tmux) {
+    t.keys(&["q"]);
+    t.wait("sidebar gone", |_, _| t.panes() == 1);
+    t.open();
+}
+
+fn sidebar(t: &Tmux) -> String {
+    t.run(&["capture-pane", "-p", "-t", "main:0.0"])
+}
+
+#[test]
+fn a_pull_request_that_needs_work_brings_its_thread_back() {
+    let t = start_with_browser("");
+    manual_follow_up(&t);
+    let red = 1;
+    // What it needed when it was found is old news.
+    github_says(&t, &pull_request("a0", "FAILURE", "MERGEABLE", &[]));
+    t.thread("alpha");
+    t.session("repo", &session_id(&t), &[&pr_link(12), ""]);
+    t.wait("red", |_, _| color(&t, "#12") == Some(red));
+    assert!(!sidebar(&t).contains("checks failed"));
+    t.thread("beta");
+    t.wait("beta on top", |left, _| in_order(left, &["beta", "alpha"]));
+    t.keys(&["f"]);
+    t.sees("nothing to follow up on");
+
+    // A new commit fails and conflicts. The user's own review is no news.
+    github_says(
+        &t,
+        &pull_request("a1", "FAILURE", "CONFLICTING", &[("r1", "me")]),
+    );
+    // Times are in seconds: alpha comes back after beta's turn ended.
+    std::thread::sleep(Duration::from_millis(1100));
+    reopen(&t);
+    t.wait("alpha on top", |left, _| {
+        in_order(left, &["alpha", "conflicts, checks failed", "beta"])
+    });
+    t.keys(&["Tab"]);
+    t.sees("f follow up");
+    t.keys(&["f"]);
+    t.sees("Asked the agent to follow up");
+    t.agent_says("did Pull request https://github.com/o/r/pull/12 has conflicts");
+    t.misses("checks failed");
+
+    // Once is enough.
+    reopen(&t);
+    t.wait("red", |_, _| color(&t, "#12") == Some(red));
+    assert!(!sidebar(&t).contains("checks failed"));
+}
+
+#[test]
+fn a_review_wakes_a_settled_thread_until_the_user_takes_over() {
+    let t = start_with_browser("");
+    manual_follow_up(&t);
+    github_says(&t, &pull_request("a0", "SUCCESS", "MERGEABLE", &[]));
+    t.thread("alpha");
+    t.session("repo", &session_id(&t), &[&pr_link(12), ""]);
+    t.wait("blue", |_, _| color(&t, "#12") == Some(4));
+    t.keys(&["s"]);
+    t.sees("1 settled");
+
+    github_says(
+        &t,
+        &pull_request("a0", "SUCCESS", "MERGEABLE", &[("r1", "someone")]),
+    );
+    reopen(&t);
+    t.wait("alpha back", |left, _| in_order(left, &["alpha", "review"]));
+    t.keys(&["Tab", "Enter"]);
+    t.tell("mine");
+    t.agent_says("did mine");
+    t.misses("review");
+}
+
+#[test]
+fn agents_follow_up_by_themselves_a_few_times_in_a_row() {
+    let t = start_with_browser("");
+    let red = 1;
+    github_says(&t, &pull_request("a0", "PENDING", "MERGEABLE", &[]));
+    t.thread("alpha");
+    t.session("repo", &session_id(&t), &[&pr_link(12), ""]);
+    t.wait("yellow", |_, _| color(&t, "#12") == Some(3));
+    t.thread("beta");
+
+    // Each new commit fails again. Once the answer is in, the agent is at work on it.
+    let fails = |commit: &str| {
+        github_says(&t, &pull_request(commit, "FAILURE", "MERGEABLE", &[]));
+        reopen(&t);
+        t.wait("red", |_, _| color(&t, "#12") == Some(red));
+    };
+    fails("a1");
+    assert!(!sidebar(&t).contains("checks failed"));
+    // Its turn is over once it comes back to the top.
+    t.wait("alpha back on top", |left, _| {
+        in_order(left, &["alpha", "beta"])
+    });
+    t.click("alpha");
+    t.agent_says("did The checks of pull request https://github.com/o/r/pull/12 failed");
+    for commit in ["a2", "a3"] {
+        fails(commit);
+        assert!(!sidebar(&t).contains("checks failed"));
+    }
+
+    // Then it is the user's turn, and after them ao's again.
+    fails("a4");
+    t.sees("checks failed");
+    t.click("alpha");
+    t.keys(&["f"]);
+    t.misses("checks failed");
+    t.agent_says("did The checks of pull request");
+    fails("a5");
+    assert!(!sidebar(&t).contains("checks failed"));
+}
+
 #[test]
 fn only_web_pages_are_opened() {
     let t = start_with_browser("exit 1");

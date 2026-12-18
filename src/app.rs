@@ -4,7 +4,7 @@ use crate::{
     archive, claude,
     config::{self, Config},
     db::{self, Db, Lifecycle, Mode, Project, Status, Thread},
-    fuzzy, git,
+    follow_up, fuzzy, git,
     new::{self, New, Worktree},
     pr,
     session::{self, Session},
@@ -40,6 +40,9 @@ const POLL_INTERVAL: Duration = Duration::from_secs(1);
 /// How often GitHub is asked about the pull requests.
 const PR_INTERVAL: Duration = Duration::from_secs(30);
 const NOTICE_TIME: Duration = Duration::from_secs(6);
+/// Follow-ups ao starts by itself in a row, before it leaves the next one to the user. Each fix
+/// can make another commit that fails again.
+const AUTO_FOLLOW_UPS: i64 = 3;
 /// Lines the list moves for each step of the mouse wheel.
 const WHEEL: usize = 2;
 
@@ -217,7 +220,7 @@ enum Job {
         found: Vec<pr::Found>,
     },
     PrStates {
-        states: HashMap<String, pr::State>,
+        standings: HashMap<String, pr::Standing>,
         result: Result<()>,
     },
     /// The browser was asked to show a page.
@@ -472,8 +475,8 @@ impl App {
         self.prs_asked = Some(Instant::now());
         let done = self.jobs.0.clone();
         std::thread::spawn(move || {
-            let (states, result) = pr::states(&urls);
-            let _ = done.send(Job::PrStates { states, result });
+            let (standings, result) = pr::states(&urls);
+            let _ = done.send(Job::PrStates { standings, result });
         });
     }
 
@@ -817,6 +820,12 @@ impl App {
             KeyCode::Char('e') => self.open_editor()?,
             KeyCode::Char('t') => self.open_terminal()?,
             KeyCode::Char('p') => self.open_pr()?,
+            KeyCode::Char('f') => {
+                let t = self.thread()?;
+                self.follow_up(&t, false)?;
+                self.selected = Some(Sel::Thread(t.id));
+                self.refresh()?;
+            }
             KeyCode::Char('?') => self.open(Modal::Help)?,
             _ => {}
         }
@@ -862,6 +871,55 @@ impl App {
             let _ = done.send(Job::Opened(pr::open(&url)));
         });
         Ok(())
+    }
+
+    /// Have the agent take care of the thread's pending follow-ups: restart it with a prompt that
+    /// says what to do. `auto` says that ao does this by itself.
+    fn follow_up(&mut self, t: &Thread, auto: bool) -> Result<()> {
+        let tasks = self.db.follow_up_tasks(&t.id)?;
+        if tasks.is_empty() {
+            bail!("nothing to follow up on");
+        }
+        if is_busy(t) {
+            bail!("the agent is busy: let it finish, or stop it with x");
+        }
+        self.db
+            .followed_up(&t.id, &follow_up::prompt(&tasks), auto)?;
+        // The prompt goes in when the agent starts, so nothing the user typed gets mixed in.
+        self.stop(t)?;
+        let t = self
+            .db
+            .thread(&t.id)?
+            .ok_or_else(|| eyre!("the thread is gone"))?;
+        new::launch(&self.db, &t, &self.screen.agent_size()?)?;
+        self.say("Asked the agent to follow up");
+        Ok(())
+    }
+
+    /// Follow up by itself on these threads, which have news, unless the user may be typing in the
+    /// agent, or it ran out of tries.
+    fn auto_follow_up(&mut self, ids: &[String]) -> Result<()> {
+        if !self.cfg.auto_follow_up {
+            return Ok(());
+        }
+        let shown = self.selected_thread().map(|t| t.id.clone());
+        for id in ids {
+            let Some(t) = self.db.thread(id)? else {
+                continue;
+            };
+            let watched = self.viewed && shown.as_ref() == Some(id);
+            if t.follow_up.is_none()
+                || is_busy(&t)
+                || watched
+                || t.auto_follow_ups >= AUTO_FOLLOW_UPS
+            {
+                continue;
+            }
+            if let Err(e) = self.follow_up(&t, true) {
+                self.fail(&e.wrap_err(format!("could not follow up on \"{}\"", t.title)));
+            }
+        }
+        self.refresh()
     }
 
     pub fn has_terminal(&self, t: &Thread) -> bool {
@@ -1359,7 +1417,11 @@ impl App {
                 self.watch = Some(watch);
                 let mut changed = false;
                 for f in found {
-                    changed |= self.db.set_pr(&f.thread, &f.url)?;
+                    if self.db.set_pr(&f.thread, &f.url)? {
+                        // What the last one needed is of no use.
+                        self.db.forget_follow_ups(&f.thread, pr::SOURCE)?;
+                        changed = true;
+                    }
                 }
                 if changed {
                     self.prs_asked = None;
@@ -1367,9 +1429,28 @@ impl App {
                 }
                 Ok(())
             }
-            Job::PrStates { states, result } => {
+            Job::PrStates { standings, result } => {
                 self.asking_prs = false;
-                self.pr_states.extend(states);
+                let mut raised = Vec::new();
+                for (url, standing) in standings {
+                    self.pr_states.insert(url.clone(), standing.state);
+                    let Some(needs) = standing.needs else {
+                        continue;
+                    };
+                    let listed = self.threads.iter().filter(|t| {
+                        t.lifecycle != Lifecycle::Archived && t.pr_url.as_ref() == Some(&url)
+                    });
+                    let ids: Vec<String> = listed.map(|t| t.id.clone()).collect();
+                    for id in ids {
+                        if self.db.report_follow_ups(&id, pr::SOURCE, &needs)? {
+                            raised.push(id);
+                        }
+                    }
+                }
+                if !raised.is_empty() {
+                    self.refresh()?;
+                    self.auto_follow_up(&raised)?;
+                }
                 // Once is enough: without gh or a network it fails every time.
                 if result.is_err() && !self.prs_failed {
                     self.prs_failed = true;
@@ -1380,6 +1461,14 @@ impl App {
             Job::Opened(result) => result,
         }
     }
+}
+
+/// The agent is doing something, or about to.
+fn is_busy(t: &Thread) -> bool {
+    matches!(
+        t.status,
+        Status::Working | Status::Background | Status::Waiting | Status::Starting
+    )
 }
 
 /// tmux would start in another folder without a word.

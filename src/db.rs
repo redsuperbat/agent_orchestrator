@@ -1,6 +1,9 @@
 //! Projects, threads and turns in SQLite. The UI and every hook process open it separately.
 
-use crate::session::{self, Session};
+use crate::{
+    follow_up::Item,
+    session::{self, Session},
+};
 use color_eyre::{Result, eyre::bail};
 use rusqlite::{
     Connection, OptionalExtension, Row, params,
@@ -126,6 +129,11 @@ pub struct Thread {
     pub base_ref: Option<String>,
     /// The address of the last pull request its agent worked on.
     pub pr_url: Option<String>,
+    /// The labels of its pending follow-ups, which the agent hasn't been asked to take care of:
+    /// `conflicts, checks failed`.
+    pub follow_up: Option<String>,
+    /// Follow-ups that ao started by itself since the user last had a say in the thread.
+    pub auto_follow_ups: i64,
     pub owns_worktree: bool,
     /// The worktree still has to be created and set up.
     pub needs_setup: bool,
@@ -167,6 +175,8 @@ impl Thread {
         match self.status {
             Status::Waiting => true,
             Status::Starting => now - self.status_at >= STARTING_SECS && !self.needs_setup,
+            Status::Working | Status::Background => false,
+            _ if self.follow_up.is_some() => true,
             Status::Done | Status::Failed => self.unread,
             _ => false,
         }
@@ -272,12 +282,40 @@ const CHROME: &str = "ALTER TABLE threads ADD COLUMN chrome INTEGER NOT NULL DEF
 
 const PR_URL: &str = "ALTER TABLE threads ADD COLUMN pr_url TEXT;";
 
+/// The sources that reported on a thread, and what they found: pending until the agent is asked
+/// to take care of it or it goes away, and kept after that so it isn't followed up again.
+const FOLLOW_UPS: &str = "
+CREATE TABLE follow_up_sources (
+    thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+    source TEXT NOT NULL,
+    PRIMARY KEY (thread_id, source)
+);
+CREATE TABLE follow_ups (
+    id INTEGER PRIMARY KEY,
+    thread_id TEXT NOT NULL,
+    source TEXT NOT NULL,
+    key TEXT NOT NULL,
+    label TEXT NOT NULL,
+    task TEXT NOT NULL,
+    pending INTEGER NOT NULL,
+    UNIQUE (thread_id, source, key),
+    FOREIGN KEY (thread_id, source) REFERENCES follow_up_sources ON DELETE CASCADE
+);
+ALTER TABLE threads ADD COLUMN auto_follow_ups INTEGER NOT NULL DEFAULT 0;
+";
+
 /// One entry per schema version; append, never edit.
-const MIGRATIONS: &[&str] = &[SCHEMA, NAMED_AT, CHROME, PR_URL];
+const MIGRATIONS: &[&str] = &[SCHEMA, NAMED_AT, CHROME, PR_URL, FOLLOW_UPS];
+
+/// Follow-ups that are done with and kept, per thread and source. Older ones are of commits long
+/// gone, and the like.
+const DONE_KEPT: i64 = 50;
 
 const THREAD_COLUMNS: &str = "id, project_id, title, title_custom, mode, chrome, session_id, pane_id, cwd, \
-    branch, base_ref, pr_url, owns_worktree, needs_setup, initial_prompt, status, status_at, \
-    unread, lifecycle, snooze_until, updated_at";
+    branch, base_ref, pr_url, auto_follow_ups, owns_worktree, needs_setup, initial_prompt, status, status_at, \
+    unread, lifecycle, snooze_until, updated_at, \
+    (SELECT group_concat(f.label, ', ' ORDER BY f.id) FROM follow_ups f \
+     WHERE f.thread_id = threads.id AND f.pending) AS follow_up";
 
 fn thread(row: &Row) -> rusqlite::Result<Thread> {
     Ok(Thread {
@@ -293,6 +331,8 @@ fn thread(row: &Row) -> rusqlite::Result<Thread> {
         branch: row.get("branch")?,
         base_ref: row.get("base_ref")?,
         pr_url: row.get("pr_url")?,
+        follow_up: row.get("follow_up")?,
+        auto_follow_ups: row.get("auto_follow_ups")?,
         owns_worktree: row.get("owns_worktree")?,
         needs_setup: row.get("needs_setup")?,
         initial_prompt: row.get("initial_prompt")?,
@@ -581,6 +621,102 @@ impl Db {
         Ok(changed > 0)
     }
 
+    // Follow-ups
+
+    /// Note all that a source finds for the thread now. New items are pending, and bring the
+    /// thread back to the user, also from snoozed or settled. What the source found the first
+    /// time counts as old, and pending items it no longer finds were taken care of. Returns
+    /// whether anything was new.
+    pub fn report_follow_ups(&self, id: &str, source: &str, items: &[Item]) -> Result<bool> {
+        let tx = self.0.unchecked_transaction()?;
+        let first = tx.execute(
+            "INSERT INTO follow_up_sources (thread_id, source) VALUES (?, ?) \
+             ON CONFLICT DO NOTHING",
+            [id, source],
+        )? > 0;
+        let pending: Vec<String> = tx
+            .prepare_cached(
+                "SELECT key FROM follow_ups WHERE thread_id = ? AND source = ? AND pending",
+            )?
+            .query_map([id, source], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        for key in pending
+            .iter()
+            .filter(|k| !items.iter().any(|i| i.key == **k))
+        {
+            tx.execute(
+                "UPDATE follow_ups SET pending = 0 WHERE thread_id = ? AND source = ? AND key = ?",
+                [id, source, key],
+            )?;
+        }
+        let mut raised = false;
+        for item in items {
+            raised |= tx.execute(
+                "INSERT INTO follow_ups (thread_id, source, key, label, task, pending) \
+                 VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING",
+                params![id, source, item.key, item.label, item.task, !first],
+            )? > 0
+                && !first;
+        }
+        tx.execute(
+            "DELETE FROM follow_ups WHERE thread_id = ?1 AND source = ?2 AND NOT pending \
+             AND id NOT IN (SELECT id FROM follow_ups WHERE thread_id = ?1 AND source = ?2 \
+             AND NOT pending ORDER BY id DESC LIMIT ?3)",
+            params![id, source, DONE_KEPT],
+        )?;
+        if raised {
+            tx.execute(
+                "UPDATE threads SET \
+                 updated_at = iif(status IN ('working', 'background'), updated_at, ?1), \
+                 snooze_until = iif(lifecycle IN ('snoozed', 'settled'), NULL, snooze_until), \
+                 lifecycle = iif(lifecycle IN ('snoozed', 'settled'), 'active', lifecycle) \
+                 WHERE id = ?2",
+                params![now(), id],
+            )?;
+        }
+        tx.commit()?;
+        Ok(raised)
+    }
+
+    /// Forget what a source found, such as when the thread moved on to another pull request: the
+    /// next report counts as its first.
+    pub fn forget_follow_ups(&self, id: &str, source: &str) -> Result<()> {
+        self.0.execute(
+            "DELETE FROM follow_up_sources WHERE thread_id = ? AND source = ?",
+            [id, source],
+        )?;
+        Ok(())
+    }
+
+    /// The tasks of the pending follow-ups, in the order they turned up.
+    pub fn follow_up_tasks(&self, id: &str) -> Result<Vec<String>> {
+        let mut q = self.0.prepare_cached(
+            "SELECT task FROM follow_ups WHERE thread_id = ? AND pending ORDER BY id",
+        )?;
+        let rows = q.query_map([id], |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// The agent is to start with this prompt about the pending follow-ups, which are done with.
+    /// `auto` says that ao asked by itself, not the user.
+    pub fn followed_up(&self, id: &str, prompt: &str, auto: bool) -> Result<()> {
+        self.0.execute(
+            "UPDATE threads SET initial_prompt = ?1, \
+             auto_follow_ups = iif(?2, auto_follow_ups + 1, 0) WHERE id = ?3",
+            params![prompt, auto, id],
+        )?;
+        self.done_following_up(id)
+    }
+
+    /// Leave the pending follow-ups to the user: they took over.
+    fn done_following_up(&self, id: &str) -> Result<()> {
+        self.0.execute(
+            "UPDATE follow_ups SET pending = 0 WHERE thread_id = ? AND pending",
+            [id],
+        )?;
+        Ok(())
+    }
+
     pub fn setup_done(&self, id: &str) -> Result<()> {
         self.0.execute(
             "UPDATE threads SET needs_setup = 0, status_at = ? WHERE id = ?",
@@ -615,7 +751,7 @@ impl Db {
              updated_at = ? WHERE id = ?",
             params![now(), id],
         )?;
-        Ok(())
+        self.done_following_up(id)
     }
 
     /// `needs_setup` is whether its worktree has to be made again when it comes back.
@@ -681,7 +817,8 @@ impl Db {
 
     // Turns
 
-    /// A prompt was sent: the session can be resumed from now on.
+    /// A prompt was sent: the session can be resumed from now on. One from the user ends the
+    /// pending follow-ups: they took over. Only the one ao started the agent with may be its own.
     pub fn start_turn(
         &self,
         t: &Thread,
@@ -697,13 +834,17 @@ impl Db {
         self.0.execute(
             "UPDATE threads SET session_id = ?1, initial_prompt = NULL, status = 'working', \
              status_at = ?2, updated_at = iif(?5, ?2, updated_at), unread = 0, \
+             auto_follow_ups = iif(?5 AND initial_prompt IS NOT ?6, 0, auto_follow_ups), \
              title = coalesce(?3, title) WHERE id = ?4",
-            params![session_id, now, title, t.id, by_user],
+            params![session_id, now, title, t.id, by_user, prompt],
         )?;
         self.0.execute(
             "INSERT INTO turns (thread_id, prompt, started_at) VALUES (?, ?, ?)",
             params![t.id, prompt, now],
         )?;
+        if by_user {
+            self.done_following_up(&t.id)?;
+        }
         Ok(())
     }
 

@@ -20,6 +20,9 @@ pub struct Config {
     pub sidebar_width: u16,
     /// Keep threads named after what they are working on.
     pub auto_name: bool,
+    /// Have agents take care of their follow-ups as soon as those turn up, such as a pull request
+    /// whose checks failed.
+    pub auto_follow_up: bool,
     /// Shell commands run in every new worktree, before Claude starts.
     pub post_create: Vec<String>,
     /// Per-project settings, by the project's path.
@@ -40,6 +43,7 @@ impl Default for Config {
             mode: Mode::Bypass,
             sidebar_width: 34,
             auto_name: true,
+            auto_follow_up: true,
             post_create: Vec::new(),
             project: HashMap::new(),
         }

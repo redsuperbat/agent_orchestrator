@@ -29,6 +29,7 @@ Run `ao` inside tmux. Press `a` to add a project, then `n` to start a thread. Fo
 | `e` | Run `$EDITOR` in the thread's folder, or an empty project's |
 | `t` | Open the thread's terminal, or go to it |
 | `p` | Open the thread's pull request in the browser |
+| `f` | Have the agent follow up, such as on its pull request |
 | `r` / `x` | Resume / stop the agent |
 | `R` | Have Claude name the thread after what it is working on |
 | `E` | Edit the name |
@@ -90,6 +91,20 @@ Its color says how it stands:
 The colors need GitHub's `gh`, logged in. It is asked every 30 seconds, with one request for all threads.
 
 The number comes from Claude's record of the session, so a pull request that only you touched isn't found.
+
+### Following up
+
+ao watches for work that turns up outside a thread's conversation, and has the thread's agent take care of it. For now, that is its pull request:
+
+- **checks failed** on its latest commit
+- **conflicts** with its base branch
+- **review**: someone else reviewed it with comments or requested changes. Your own reviews, and those your agents write in your name, don't count.
+
+ao restarts the agent with a prompt that says what to do, such as to fix the cause and push the fix, and the thread works on it, also when it was snoozed or settled. The prompt goes in as the agent starts, so it can't mix with something you had typed.
+
+ao leaves it to you instead when the agent is busy, when you are looking at that thread, or after 3 follow-ups in a row that it started by itself, as each fix can fail again. Then the thread comes back to the top of the list and says what in place of its project, such as `conflicts, checks failed`. Press `f` to send the prompt. Pressing `f`, or a prompt of your own in the thread, lets ao start the next 3. With `auto_follow_up = false`, ao always leaves it to you.
+
+Each thing is followed up once: the same failure on the same commit, or the same review, doesn't come back. Whatever was there when ao first looked doesn't either. A prompt of your own in the thread, or settling it, ends a follow-up, as does the problem going away.
 
 ### Threads without a project
 
@@ -171,6 +186,7 @@ claude = "claude"           # program to start
 mode = "bypassPermissions"  # or auto, acceptEdits, manual, plan
 sidebar_width = 34
 auto_name = true            # keep threads named after their work
+auto_follow_up = true       # have agents follow up by themselves
 post_create = ["git submodule update --init"]  # run in every new worktree
 
 [project."~/Workspace/app"]

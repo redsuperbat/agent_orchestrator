@@ -1,6 +1,6 @@
 //! Pull requests: which one a thread works on, how it stands, and opening it in the browser.
 
-use crate::{config, db::Thread};
+use crate::{config, db::Thread, follow_up::Item};
 use color_eyre::{
     Result,
     eyre::{Context, bail},
@@ -139,6 +139,65 @@ pub enum State {
     Closed,
 }
 
+/// Follow-ups from pull requests go by this name.
+pub const SOURCE: &str = "pr";
+
+/// Something in a pull request that its thread's agent can take care of.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Need {
+    Conflicts,
+    Checks,
+    Review,
+}
+
+impl Need {
+    /// `of` says which time it happened: a commit, or a review.
+    fn item(self, url: &str, of: &str) -> Item {
+        let (name, label, task) = match self {
+            Self::Conflicts => (
+                "conflicts",
+                "conflicts",
+                format!(
+                    "Pull request {url} has conflicts with its base branch: bring in the base \
+                     branch, resolve them, check that it still builds and passes its tests, and \
+                     push."
+                ),
+            ),
+            Self::Checks => (
+                "checks",
+                "checks failed",
+                format!(
+                    "The checks of pull request {url} failed: find out why with \
+                     `gh pr checks {url}` and the logs of the failed runs, fix the cause, and \
+                     push the fix."
+                ),
+            ),
+            Self::Review => (
+                "review",
+                "review",
+                format!(
+                    "Pull request {url} got a new review: read the reviews and their comments on \
+                     lines (`gh pr view {url} --comments`, and the pull request's comments \
+                     through `gh api`), make the changes that are called for, push them, and \
+                     reply where you disagree."
+                ),
+            ),
+        };
+        Item {
+            key: format!("{name}:{of}"),
+            label: label.into(),
+            task,
+        }
+    }
+}
+
+/// How a pull request stands, and what in it needs work.
+pub struct Standing {
+    pub state: State,
+    /// None while GitHub doesn't know yet whether it has conflicts.
+    pub needs: Option<Vec<Item>>,
+}
+
 /// What GitHub says about a pull request.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -148,10 +207,15 @@ struct Details {
     mergeable: String,
     merge_state_status: String,
     commits: Value,
+    #[serde(default)]
+    author: Value,
+    #[serde(default)]
+    reviews: Value,
 }
 
 const DETAILS: &str = "fragment details on PullRequest { state isDraft mergeable mergeStateStatus \
-    commits(last: 1) { nodes { commit { statusCheckRollup { state } } } } }";
+    author { login } commits(last: 1) { nodes { commit { oid statusCheckRollup { state } } } } \
+    reviews(last: 20, states: [CHANGES_REQUESTED, COMMENTED]) { nodes { id author { login } } } }";
 
 impl Details {
     /// None while GitHub is still working it out, which it does after each change to the base.
@@ -176,11 +240,45 @@ impl Details {
             _ => Some(State::Blocked),
         }
     }
+
+    /// `viewer` is who asked: the user, whose agents write reviews in their name too.
+    fn needs(&self, url: &str, viewer: Option<&str>) -> Option<Vec<Item>> {
+        if matches!(self.state.as_str(), "MERGED" | "CLOSED") {
+            return Some(Vec::new());
+        }
+        if self.mergeable == "UNKNOWN" {
+            return None;
+        }
+        let commit = &self.commits["nodes"][0]["commit"];
+        let oid = commit["oid"].as_str().unwrap_or_default();
+        let mut needs = Vec::new();
+        if self.mergeable == "CONFLICTING" {
+            needs.push(Need::Conflicts.item(url, oid));
+        }
+        let failed = matches!(
+            commit["statusCheckRollup"]["state"].as_str(),
+            Some("FAILURE" | "ERROR")
+        );
+        // Checks that a newer run replaced can still count as failed.
+        if failed && !matches!(self.merge_state_status.as_str(), "CLEAN" | "HAS_HOOKS") {
+            needs.push(Need::Checks.item(url, oid));
+        }
+        let author = self.author["login"].as_str();
+        let reviews = self.reviews["nodes"].as_array().into_iter().flatten();
+        let mut by_others = reviews.rev().filter(|r| {
+            let by = r["author"]["login"].as_str();
+            by.is_some() && by != author && by != viewer
+        });
+        if let Some(id) = by_others.next().and_then(|r| r["id"].as_str()) {
+            needs.push(Need::Review.item(url, id));
+        }
+        Some(needs)
+    }
 }
 
 /// Ask GitHub how these stand, by address. Leaves out those it has no answer for; the error is
 /// about a whole server that could not be asked.
-pub fn states(urls: &[String]) -> (HashMap<String, State>, Result<()>) {
+pub fn states(urls: &[String]) -> (HashMap<String, Standing>, Result<()>) {
     let mut servers: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
     for url in urls {
         let host = url.split('/').nth(2).unwrap_or_default();
@@ -200,12 +298,13 @@ pub fn states(urls: &[String]) -> (HashMap<String, State>, Result<()>) {
 }
 
 /// One request for all of them, through GitHub's command line, which has the user's login.
-fn ask(host: &str, urls: &[&str]) -> Result<Vec<(String, State)>> {
+fn ask(host: &str, urls: &[&str]) -> Result<Vec<(String, Standing)>> {
     let parts = urls.iter().enumerate();
     // GraphQL writes text the way JSON does.
     let parts =
         parts.map(|(i, url)| format!("p{i}: resource(url: {}) {{ ...details }}", json!(url)));
-    let query = format!("{{ {} }} {DETAILS}", parts.collect::<Vec<_>>().join(" "));
+    let parts = parts.collect::<Vec<_>>().join(" ");
+    let query = format!("{{ viewer {{ login }} {parts} }} {DETAILS}");
     let out = Command::new("gh")
         .args(["api", "graphql", "--hostname", host])
         .args(["-f", &format!("query={query}")])
@@ -220,13 +319,18 @@ fn ask(host: &str, urls: &[&str]) -> Result<Vec<(String, State)>> {
         let reason = error.trim().lines().next().unwrap_or("no answer");
         bail!("gh: {reason}");
     }
-    let state = |i: usize| {
+    let viewer = answer["data"]["viewer"]["login"].as_str();
+    let standing = |i: usize, url: &str| {
         let details = answer["data"][format!("p{i}")].clone();
-        serde_json::from_value::<Details>(details).ok()?.state()
+        let details = serde_json::from_value::<Details>(details).ok()?;
+        Some(Standing {
+            state: details.state()?,
+            needs: details.needs(url, viewer),
+        })
     };
     let urls = urls.iter().enumerate();
     Ok(urls
-        .filter_map(|(i, url)| Some((url.to_string(), state(i)?)))
+        .filter_map(|(i, url)| Some((url.to_string(), standing(i, url)?)))
         .collect())
 }
 

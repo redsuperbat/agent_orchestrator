@@ -33,6 +33,7 @@ const KEYS: &[(&str, &str)] = &[
     ("e", "run $EDITOR in the folder"),
     ("t", "open the thread's terminal, or go to it"),
     ("p", "open the thread's pull request in the browser"),
+    ("f", "have the agent follow up, such as on its pull request"),
     ("r", "resume"),
     ("x", "stop the agent"),
     ("R", "name it after what it is working on"),
@@ -198,10 +199,15 @@ fn thread_lines(app: &App, t: &Thread, now: i64, width: usize) -> Vec<Line<'stat
         pr.push(' ');
     }
     let room = width.saturating_sub(title_width(&pr) + title_width(mark) + 5);
-    let place = shorten(&app.place(t), room);
+    // What it has to follow up on takes the place of where the thread works.
+    let (place, color) = match &t.follow_up {
+        Some(labels) => (labels.clone(), Color::Yellow),
+        None => (app.place(t), DIM),
+    };
+    let place = shorten(&place, room);
     let pad = room.saturating_sub(title_width(&place));
     let place = vec![
-        format!("   {place}{}", " ".repeat(pad + 1)).fg(DIM),
+        format!("   {place}{}", " ".repeat(pad + 1)).fg(color),
         Span::styled(pr, pr_style(state)),
         mark.fg(Color::Black).bg(Color::Cyan).bold(),
     ];
@@ -278,6 +284,9 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
         (Some(n), _) if n.error => (n.text.clone(), Color::Red),
         (Some(n), _) => (n.text.clone(), Color::Green),
         (None, Some((text, _))) => (format!("/{text} · esc clears"), Color::Blue),
+        (None, None) if app.selected_thread().is_some_and(|t| t.follow_up.is_some()) => {
+            ("f follow up · ? keys".into(), Color::Yellow)
+        }
         (None, None) => ("n new · d archive · ? keys".into(), DIM),
     };
     let text = Paragraph::new(text).fg(color).wrap(Wrap { trim: true });

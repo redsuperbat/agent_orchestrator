@@ -55,6 +55,13 @@ fn lines(db: &Db) -> Result<Vec<Line<'static>>> {
         lines.push(format!("branch {branch}").dark_gray().into());
     }
     lines.push("".into());
+    if let Some(labels) = &t.follow_up {
+        let text = format!(
+            "To follow up: {labels}. Press f in the sidebar to have the agent take care of it."
+        );
+        lines.push(text.fg(Color::Yellow).into());
+        lines.push("".into());
+    }
     if t.status == Status::Stopped {
         let hint = if t.session_id.is_some() {
             "Stopped. Press enter to resume the conversation."
