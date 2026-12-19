@@ -72,6 +72,7 @@ pub enum Modal {
     NewThread(Box<Form>),
     Import(Box<Import>),
     Archive(Box<Archive>),
+    ArchiveProject(Project),
     Unarchive(Box<Unarchive>),
 }
 
@@ -323,9 +324,12 @@ pub struct App {
     /// When the config file last changed, as of the last look. None when there is none.
     cfg_changed: Option<SystemTime>,
     screen: Screen,
+    /// The ones that aren't archived.
     pub projects: Vec<Project>,
     /// The built-in project that holds the threads without one. It is always last in `projects`.
     scratch: i64,
+    /// Only for the names of their archived threads.
+    archived_projects: Vec<Project>,
     pub threads: Vec<Thread>,
     pub selected: Option<Sel>,
     /// List snoozed and settled threads too. Archived ones are never listed.
@@ -370,6 +374,7 @@ impl App {
             screen,
             projects: Vec::new(),
             scratch,
+            archived_projects: Vec::new(),
             threads: Vec::new(),
             selected,
             show_all: false,
@@ -602,7 +607,8 @@ impl App {
     fn refresh(&mut self) -> Result<()> {
         let before = self.rows();
         let at = before.iter().position(|r| self.is_selected(*r));
-        self.projects = self.db.projects()?;
+        let projects = self.db.projects()?;
+        (self.archived_projects, self.projects) = projects.into_iter().partition(|p| p.archived);
         self.projects.sort_by_key(|p| p.id == self.scratch);
         self.threads = self.db.threads()?;
         let now = db::now();
@@ -707,7 +713,8 @@ impl App {
 
     /// The thread's project, and its branch if it has its own.
     pub fn place(&self, t: &Thread) -> String {
-        let project = self.projects.iter().find(|p| p.id == t.project_id);
+        let mut projects = self.projects.iter().chain(&self.archived_projects);
+        let project = projects.find(|p| p.id == t.project_id);
         let mut place = project.map(|p| p.name.clone()).unwrap_or_default();
         if let Some(branch) = &t.branch {
             place += &format!(" · {branch}");
@@ -863,6 +870,7 @@ impl App {
             Some(Modal::NewThread(_)) => self.form_key(key),
             Some(Modal::Import(_)) => self.import_key(key),
             Some(Modal::Archive(_)) => self.archive_key(key),
+            Some(Modal::ArchiveProject(_)) => self.archive_project_key(key),
             Some(Modal::Unarchive(_)) => self.unarchive_key(key),
         }
     }
@@ -1544,15 +1552,12 @@ impl App {
     fn archive(&mut self) -> Result<()> {
         if let Some(Sel::Project(id)) = self.selected {
             let mut threads = self.threads.iter().filter(|t| t.project_id == id);
-            if threads.clone().any(|t| t.lifecycle != Lifecycle::Archived) {
+            if threads.any(|t| t.lifecycle != Lifecycle::Archived) {
                 bail!("it still has snoozed or settled threads: press v to list them");
             }
-            if threads.next().is_some() {
-                bail!("it still has archived threads: ao thread delete removes them");
-            }
-            self.db.delete_project(id)?;
-            self.say("Removed the project from the list; its files are untouched");
-            return self.refresh();
+            let project = self.projects.iter().find(|p| p.id == id);
+            let project = project.ok_or_else(|| eyre!("the project is gone"))?;
+            return self.open(Modal::ArchiveProject(project.clone()));
         }
         let thread = self.thread()?;
         let frees_worktree = archive::frees_worktree(&thread, &self.threads);
@@ -1591,6 +1596,23 @@ impl App {
             });
         }
         self.refresh()
+    }
+
+    fn archive_project_key(&mut self, key: KeyEvent) -> Result<()> {
+        let Some(Modal::ArchiveProject(p)) = &self.modal else {
+            return Ok(());
+        };
+        let p = p.clone();
+        match key.code {
+            KeyCode::Esc => self.close_modal(),
+            KeyCode::Enter => {
+                self.close_modal()?;
+                self.db.archive_project(p.id)?;
+                self.say(format!("Archived \"{}\"", p.name));
+                self.refresh()
+            }
+            _ => Ok(()),
+        }
     }
 
     /// List the archived threads, to bring one back.

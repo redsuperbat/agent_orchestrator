@@ -1173,14 +1173,8 @@ fn deleting_for_good_keeps_the_projects_files() {
     let t = Tmux::start();
     t.thread("write one");
     t.archive("write one");
-    t.keys(&["d"]);
-    t.sees("it still has archived threads");
     t.ao_says("thread delete 'write one'", "Deleted \"write one\"");
     assert_eq!(t.list("--all"), "No threads yet\n");
-    // The project can go now that it has no threads. The sidebar may not have noticed yet.
-    std::thread::sleep(Duration::from_millis(1500));
-    t.keys(&["d"]);
-    t.sees("No projects yet");
     assert!(Path::new(&t.path("repo/written.txt")).exists());
 }
 
@@ -1336,6 +1330,29 @@ fn projects_without_threads_come_last() {
     t.keys(&["Tab", "Right"]);
     t.misses("Work in");
     t.keys(&["Escape"]);
+}
+
+#[test]
+fn an_archived_project_comes_back_when_added_again() {
+    let t = Tmux::start();
+    t.keys(&["d"]);
+    t.sees("Archive the project \"repo\"?");
+    t.keys(&["Escape"]);
+    t.misses("esc go back");
+    t.sees(" repo");
+    t.keys(&["d"]);
+    t.sees("Archive the project \"repo\"?");
+    t.keys(&["Enter"]);
+    t.sees("No projects yet");
+    t.keys(&["a"]);
+    t.sees("Add a project");
+    t.keys(&["Enter"]);
+    t.sees(" repo");
+    // A new thread brings it back too.
+    t.keys(&["d", "Enter"]);
+    t.sees("No projects yet");
+    t.ao_says("new --project repo gamma", "gamma");
+    t.wait("project back", |left, _| left.contains(" repo"));
 }
 
 // The mouse

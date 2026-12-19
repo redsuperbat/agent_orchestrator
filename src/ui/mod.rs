@@ -4,7 +4,7 @@ use crate::{
     app::{
         App, Archive, CopyList, Field, Form, Import, Load, Modal, Row, Unarchive, snooze_options,
     },
-    db::{self, Group, Lifecycle, Status, Thread},
+    db::{self, Group, Lifecycle, Project, Status, Thread},
     pr, vim,
 };
 use ratatui::{
@@ -46,7 +46,7 @@ const KEYS: &[(&str, &str)] = &[
     ("y", "copy the thread's id, name, branch, folder…"),
     ("v", "list snoozed and settled threads too"),
     ("/", "search titles, branches, projects and prompts"),
-    ("d", "archive the thread, or remove an empty project"),
+    ("d", "archive the thread, or an empty project"),
     ("A", "search archived threads, to bring one back"),
     ("q", "quit; agents and terminals keep running"),
 ];
@@ -67,6 +67,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         Some(Modal::NewThread(form)) => draw_form(f, area, app, form),
         Some(Modal::Import(i)) => draw_import(f, area, app, i),
         Some(Modal::Archive(a)) => draw_archive(f, area, a),
+        Some(Modal::ArchiveProject(p)) => draw_archive_project(f, area, p),
         Some(Modal::Unarchive(u)) => draw_unarchive(f, area, app, u),
         Some(Modal::Copy(c)) => draw_copy(f, area, app, c),
         _ => {}
@@ -595,6 +596,19 @@ fn draw_archive(f: &mut Frame, area: Rect, a: &Archive) {
     lines.push("To bring it back, find it with A.".into());
     lines.push(Line::default());
     lines.push("enter archive · esc go back".fg(DIM).into());
+    let inner = popup(f, area, " Archive ", 84, lines.len() as u16);
+    f.render_widget(Paragraph::new(lines), inner);
+}
+
+fn draw_archive_project(f: &mut Frame, area: Rect, p: &Project) {
+    let lines: Vec<Line> = vec![
+        format!("Archive the project \"{}\"?", p.name).bold().into(),
+        "Takes it off the list. Its files are untouched:".into(),
+        p.path.clone().fg(DIM).into(),
+        "To bring it back, add its folder again with a.".into(),
+        Line::default(),
+        "enter archive · esc go back".fg(DIM).into(),
+    ];
     let inner = popup(f, area, " Archive ", 84, lines.len() as u16);
     f.render_widget(Paragraph::new(lines), inner);
 }

@@ -108,6 +108,8 @@ pub struct Project {
     pub id: i64,
     pub name: String,
     pub path: String,
+    /// Left out of the list until it is added again or gets a thread that isn't archived.
+    pub archived: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -307,8 +309,28 @@ ALTER TABLE threads ADD COLUMN auto_follow_ups INTEGER NOT NULL DEFAULT 0;
 /// The new thread prompt the user is writing for each project, until they start the thread.
 const DRAFT: &str = "ALTER TABLE projects ADD COLUMN draft TEXT;";
 
+/// Projects put away from the list. A thread that is added to one, or brought back in it, brings
+/// it back too, whichever way that happens.
+const PROJECT_ARCHIVED: &str = "
+ALTER TABLE projects ADD COLUMN archived INTEGER NOT NULL DEFAULT 0;
+CREATE TRIGGER thread_added_brings_back_its_project AFTER INSERT ON threads
+WHEN NEW.lifecycle != 'archived'
+BEGIN UPDATE projects SET archived = 0 WHERE id = NEW.project_id AND archived; END;
+CREATE TRIGGER thread_back_brings_back_its_project AFTER UPDATE OF lifecycle ON threads
+WHEN NEW.lifecycle != 'archived'
+BEGIN UPDATE projects SET archived = 0 WHERE id = NEW.project_id AND archived; END;
+";
+
 /// One entry per schema version; append, never edit.
-const MIGRATIONS: &[&str] = &[SCHEMA, NAMED_AT, CHROME, PR_URL, FOLLOW_UPS, DRAFT];
+const MIGRATIONS: &[&str] = &[
+    SCHEMA,
+    NAMED_AT,
+    CHROME,
+    PR_URL,
+    FOLLOW_UPS,
+    DRAFT,
+    PROJECT_ARCHIVED,
+];
 
 /// Follow-ups that are done with and kept, per thread and source. Older ones are of commits long
 /// gone, and the like.
@@ -345,6 +367,15 @@ fn thread(row: &Row) -> rusqlite::Result<Thread> {
         lifecycle: row.get("lifecycle")?,
         snooze_until: row.get("snooze_until")?,
         updated_at: row.get("updated_at")?,
+    })
+}
+
+fn project(r: &rusqlite::Row) -> rusqlite::Result<Project> {
+    Ok(Project {
+        id: r.get(0)?,
+        name: r.get(1)?,
+        path: r.get(2)?,
+        archived: r.get(3)?,
     })
 }
 
@@ -401,24 +432,20 @@ impl Db {
 
     // Projects
 
+    /// Archived ones too.
     pub fn projects(&self) -> Result<Vec<Project>> {
         let mut q = self.0.prepare_cached(
-            "SELECT id, name, path FROM projects ORDER BY name COLLATE NOCASE, id",
+            "SELECT id, name, path, archived FROM projects ORDER BY name COLLATE NOCASE, id",
         )?;
-        let rows = q.query_map([], |r| {
-            Ok(Project {
-                id: r.get(0)?,
-                name: r.get(1)?,
-                path: r.get(2)?,
-            })
-        })?;
+        let rows = q.query_map([], project)?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    /// Add a project, or return the one already at this path.
+    /// Add a project, or return the one already at this path, brought back if it was archived.
     pub fn add_project(&self, name: &str, path: &str) -> Result<i64> {
         self.0.execute(
-            "INSERT INTO projects (name, path, created_at) VALUES (?, ?, ?) ON CONFLICT DO NOTHING",
+            "INSERT INTO projects (name, path, created_at) VALUES (?, ?, ?) \
+             ON CONFLICT (path) DO UPDATE SET archived = 0 WHERE archived",
             params![name, path, now()],
         )?;
         Ok(self
@@ -451,9 +478,9 @@ impl Db {
         Ok(())
     }
 
-    /// Fails while the project still has threads.
-    pub fn delete_project(&self, id: i64) -> Result<()> {
-        self.0.execute("DELETE FROM projects WHERE id = ?", [id])?;
+    pub fn archive_project(&self, id: i64) -> Result<()> {
+        self.0
+            .execute("UPDATE projects SET archived = 1 WHERE id = ?", [id])?;
         Ok(())
     }
 
@@ -480,16 +507,10 @@ impl Db {
 
     pub fn project_of(&self, thread_id: &str) -> Result<Project> {
         Ok(self.0.query_row(
-            "SELECT p.id, p.name, p.path FROM projects p JOIN threads t ON t.project_id = p.id \
-             WHERE t.id = ?",
+            "SELECT p.id, p.name, p.path, p.archived FROM projects p \
+             JOIN threads t ON t.project_id = p.id WHERE t.id = ?",
             [thread_id],
-            |r| {
-                Ok(Project {
-                    id: r.get(0)?,
-                    name: r.get(1)?,
-                    path: r.get(2)?,
-                })
-            },
+            project,
         )?)
     }
 
