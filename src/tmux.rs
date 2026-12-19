@@ -253,7 +253,7 @@ impl Screen {
         if let Some(pane) = &self.shown_terminal {
             return tmux(&["select-pane", "-t", pane]).map(drop);
         }
-        // For `ao new`, as in the agent.
+        // For `ao thread create`, as in the agent.
         let id = format!("{THREAD_VAR}={thread}");
         let env = home_env();
         let mut args = vec!["split-window", "-v", "-l", TERMINAL_HEIGHT];

@@ -217,12 +217,14 @@ impl Tmux {
         self.misses("esc go back");
     }
 
-    /// What ao prints with these arguments, run in a window of its own.
+    /// What ao prints with these arguments, run in the repository in a window of its own.
     fn ao(&self, args: &str) -> String {
-        let (out, done) = (self.path("out.txt"), self.path("done"));
+        let (out, done, repo) = (self.path("out.txt"), self.path("done"), self.path("repo"));
         let home = format!("AO_HOME={}", self.path("home"));
         let line = format!("{AO} {args} > {out} 2>&1; touch {done}");
-        self.run(&["new-window", "-d", "-t", "main:", "-e", &home, &line]);
+        let mut window = vec!["new-window", "-d", "-t", "main:", "-c", &repo];
+        window.extend(["-e", &home, &line]);
+        self.run(&window);
         self.wait("end to ao", |_, _| Path::new(&done).exists());
         std::fs::remove_file(done).unwrap();
         std::fs::read_to_string(out).unwrap()
@@ -1153,8 +1155,8 @@ fn an_agent_brings_back_an_archived_thread() {
     t.thread("beta");
     // The name is also that of a thread that runs, which can't be meant.
     t.thread("alpha");
-    t.tell("run ao thread resume alpha");
-    t.agent_says("Resumed \"alpha\"");
+    t.tell("run ao thread restore alpha");
+    t.agent_says("Restored \"alpha\"");
     t.sees("● alpha");
     // The one that did it is still shown.
     t.agent_says("did alpha");
@@ -1166,6 +1168,7 @@ fn a_stopped_thread_is_resumed_from_a_shell() {
     t.thread("alpha");
     t.keys(&["x"]);
     t.sees("○ alpha");
+    t.ao_says("thread restore alpha", "\"alpha\" is not archived");
     t.ao_says("thread resume alpha", "Resumed \"alpha\"");
     t.agent_says("fake resume");
     t.sees("● alpha");
@@ -1474,7 +1477,7 @@ fn the_wheel_scrolls_the_list() {
     t.sees("✓ delta");
 }
 
-// Threads started with `ao new`
+// Threads started with `ao thread create`
 
 #[test]
 fn an_agent_starts_a_thread_in_the_background() {
@@ -1486,7 +1489,7 @@ fn an_agent_starts_a_thread_in_the_background() {
     t.sees("auto: asks about risky actions");
     t.keys(&["Enter"]);
     t.sees("✓ alpha");
-    t.tell("run ao new 'write beta'");
+    t.tell("run ao thread create 'write beta'");
     t.agent_says("Started \"write beta\"");
     t.sees("✓ write beta");
     // The one that started it is still shown.
@@ -1502,12 +1505,12 @@ fn an_agent_starts_a_thread_in_the_background() {
 fn an_agent_starts_a_thread_in_a_worktree() {
     let t = Tmux::start();
     t.thread("alpha");
-    t.tell("run ao new --worktree --branch side --base main 'write beta'");
+    t.tell("run ao thread create --worktree --branch side --base main 'write beta'");
     t.agent_says("on the new branch side, from main");
     t.sees("✓ write beta");
     assert!(Path::new(&t.path("repo__worktrees/side/setup.txt")).exists());
     assert!(Path::new(&t.path("repo__worktrees/side/written.txt")).exists());
-    t.tell("run ao new --worktree --branch side gamma");
+    t.tell("run ao thread create --worktree --branch side gamma");
     t.agent_says("branch side already exists");
     t.misses("gamma");
 }
@@ -1516,7 +1519,7 @@ fn an_agent_starts_a_thread_in_a_worktree() {
 fn an_agent_starts_a_thread_with_chrome() {
     let t = Tmux::start();
     t.thread("alpha");
-    t.tell("run ao new --chrome beta");
+    t.tell("run ao thread create --chrome beta");
     t.sees("✓ beta");
     t.keys(&["g"]);
     t.agent_says("did beta");
@@ -1532,11 +1535,11 @@ fn an_agent_starts_a_thread_in_another_project() {
     t.keys(&["Enter"]);
     t.sees("✓ alpha");
     // Its own project, unless it names another.
-    t.tell("run ao new beta");
+    t.tell("run ao thread create beta");
     t.wait("beta", |left, _| in_project(left, "✓ beta", "No project"));
-    t.tell("run ao new --project repo gamma");
+    t.tell("run ao thread create --project repo gamma");
     t.wait("gamma", |left, _| in_project(left, "✓ gamma", "repo"));
-    t.tell("run ao new --project nope delta");
+    t.tell("run ao thread create --project nope delta");
     t.agent_says("there is no project nope, only: No project, repo");
     t.misses("delta");
 }
@@ -1547,10 +1550,10 @@ fn a_shell_starts_a_thread_in_the_folders_project() {
     t.keys(&["q"]);
     t.wait("sidebar gone", |_, _| t.panes() == 1);
     t.keys(&["mkdir sub; cd sub; clear", "Enter"]);
-    t.keys(&[AO, " new 'write alpha'", "Enter"]);
+    t.keys(&[AO, " thread create 'write alpha'", "Enter"]);
     t.sees("Started \"write alpha\"");
     t.keys(&["cd /; clear", "Enter"]);
-    t.keys(&[AO, " new beta", "Enter"]);
+    t.keys(&[AO, " thread create beta", "Enter"]);
     t.sees("this folder is in no project");
     // The sidebar finds it running.
     t.open();
@@ -2567,4 +2570,69 @@ fn a_taken_branch_name_is_refused() {
     t.type_text("taken");
     t.keys(&["Enter"]);
     t.sees("branch taken already exists");
+}
+
+// Projects with `ao project`
+
+#[test]
+fn projects_are_created_listed_and_archived_from_a_shell() {
+    let t = Tmux::shell();
+    t.ao_says("project list", "No projects yet");
+    // The repository it runs in, unless told another folder.
+    t.ao_says(
+        "project create",
+        &format!("Added \"repo\", in {}", t.path("repo")),
+    );
+    t.ao_says("project create .", "\"repo\" is a project already");
+    t.ao_says(
+        &format!("project create {}", t.path("code")),
+        "Added \"code\"",
+    );
+    t.ao_says("project create nope", "there is no folder nope");
+    let list = t.ao("project list");
+    assert!(in_order(&list, &["NAME", "code", "repo"]), "{list}");
+    assert!(!list.contains("No project"), "{list}");
+
+    t.ao_says("project archive code", "Archived \"code\"");
+    t.ao_says("project archive code", "\"code\" is archived already");
+    t.ao_says("project archive nope", "there is no project nope");
+    assert!(!t.ao("project list").contains("code"));
+    let list = t.ao("project list --all");
+    let line = list.lines().find(|l| l.starts_with("code ")).unwrap();
+    assert!(line.contains("archived"), "{list}");
+
+    // Restoring brings it back, and so does creating it again.
+    t.ao_says("project restore repo", "\"repo\" is not archived");
+    t.ao_says("project restore code", "Restored \"code\"");
+    assert!(t.ao("project list").contains("code"));
+    t.ao_says("project archive code", "Archived \"code\"");
+    t.ao_says(
+        &format!("project create {}", t.path("code")),
+        "Restored \"code\"",
+    );
+    assert!(t.ao("project list").contains("code"));
+    t.open();
+    t.sees(" code");
+    t.sees(" repo");
+}
+
+#[test]
+fn a_project_with_open_threads_is_not_archived() {
+    let t = Tmux::start();
+    t.thread("alpha");
+    t.ao_says(
+        "project archive repo",
+        "\"repo\" still has threads that aren't archived",
+    );
+    t.archive("alpha");
+    t.ao_says("project archive repo", "Archived \"repo\"");
+    t.ao_says("project list", "No open projects");
+}
+
+#[test]
+fn an_agent_still_starts_a_thread_the_old_way() {
+    let t = Tmux::start();
+    t.thread("alpha");
+    t.tell("run ao new beta");
+    t.sees("✓ beta");
 }

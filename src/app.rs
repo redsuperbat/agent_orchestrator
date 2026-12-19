@@ -582,7 +582,7 @@ impl App {
     /// Compare with tmux, which knows what really runs, then show the result.
     fn poll(&mut self) -> Result<()> {
         self.reload_config();
-        // Read before the panes: `ao new` can start an agent in between, which would look gone.
+        // Read before the panes: `ao thread create` can start an agent in between, which would look gone.
         let threads = self.db.threads()?;
         let (panes, viewed) = self.screen.poll()?;
         self.viewed = viewed;

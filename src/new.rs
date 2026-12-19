@@ -1,4 +1,4 @@
-//! Creating threads and starting their agents, from the sidebar or with `ao new`.
+//! Creating threads and starting their agents, from the sidebar or with `ao thread create`.
 
 use crate::{
     claude,
@@ -92,6 +92,11 @@ fn find_project(
             .cloned()
             .ok_or_else(|| eyre!("this folder is in no project: pick one with --project"));
     };
+    named_project(projects, wanted)
+}
+
+/// The project in this folder, or else with this name.
+pub fn named_project(projects: &[Project], wanted: &str) -> Result<Project> {
     let path = std::fs::canonicalize(config::expand_home(wanted)).ok();
     let at_path = |p: &&Project| path.as_deref() == Some(Path::new(&p.path));
     if let Some(p) = projects.iter().find(at_path) {

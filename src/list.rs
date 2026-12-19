@@ -8,7 +8,7 @@ use crate::{
 use color_eyre::Result;
 use std::collections::HashMap;
 
-/// List the threads with their IDs, in the sidebar's order.
+/// List the threads in the sidebar's order: ID, status, project and name.
 #[derive(clap::Args)]
 pub struct Args {
     /// List snoozed, settled and archived threads too.

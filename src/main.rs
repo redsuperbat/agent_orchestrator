@@ -13,6 +13,7 @@ mod hook;
 mod list;
 mod new;
 mod pr;
+mod project;
 mod repos;
 mod resume;
 mod run;
@@ -28,7 +29,11 @@ use std::io::{Read, Write};
 
 /// Run many Claude Code threads side by side in tmux.
 #[derive(Parser)]
-#[command(name = "ao", version)]
+#[command(
+    name = "ao",
+    version,
+    after_help = "Run ao without a command, inside tmux, to open the sidebar."
+)]
 struct Cli {
     #[command(subcommand)]
     command: Option<Command>,
@@ -37,29 +42,42 @@ struct Cli {
 /// The hidden ones are run by ao itself.
 #[derive(Subcommand)]
 enum Command {
-    New(new::Args),
     /// Manage threads.
     #[command(subcommand)]
     Thread(ThreadCommand),
+    /// Manage projects.
+    #[command(subcommand)]
+    Project(ProjectCommand),
     /// Report an event from Claude (run by its hooks).
     #[command(hide = true)]
     Hook,
     /// Start a thread's agent (run in its pane).
     #[command(hide = true)]
-    Run {
-        thread: String,
-    },
+    Run { thread: String },
     /// Describe the selected thread (run beside the sidebar).
     #[command(hide = true)]
     Card,
+    /// `ao thread create`, as it was called before. Agents that started then still run it.
+    #[command(hide = true)]
+    New(new::Args),
 }
 
 #[derive(Subcommand)]
 enum ThreadCommand {
-    Archive(archive::Args),
-    Delete(delete::Args),
+    Create(new::Args),
     List(list::Args),
     Resume(resume::Args),
+    Archive(archive::Args),
+    Restore(resume::RestoreArgs),
+    Delete(delete::Args),
+}
+
+#[derive(Subcommand)]
+enum ProjectCommand {
+    Create(project::CreateArgs),
+    List(project::ListArgs),
+    Archive(project::ArchiveArgs),
+    Restore(project::RestoreArgs),
 }
 
 fn main() -> Result<()> {
@@ -70,7 +88,7 @@ fn main() -> Result<()> {
         }
         Some(Command::Run { thread }) => run::run(&thread),
         Some(Command::Card) => card::run(),
-        Some(Command::New(args)) => {
+        Some(Command::New(args) | Command::Thread(ThreadCommand::Create(args))) => {
             plain_errors()?;
             new::run(&args)
         }
@@ -86,9 +104,22 @@ fn main() -> Result<()> {
             plain_errors()?;
             resume::run(&args)
         }
+        Some(Command::Thread(ThreadCommand::Restore(args))) => {
+            plain_errors()?;
+            resume::restore(&args)
+        }
         Some(Command::Thread(ThreadCommand::List(args))) => {
             plain_errors()?;
             list::run(&args)
+        }
+        Some(Command::Project(command)) => {
+            plain_errors()?;
+            match command {
+                ProjectCommand::Create(args) => project::create(&args),
+                ProjectCommand::Archive(args) => project::archive(&args),
+                ProjectCommand::List(args) => project::list(&args),
+                ProjectCommand::Restore(args) => project::restore(&args),
+            }
         }
         None => {
             plain_errors()?;

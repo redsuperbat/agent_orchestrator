@@ -17,7 +17,7 @@ use std::{
     process::{Command, Stdio},
 };
 
-/// Stop a thread's agent and archive it. `ao thread resume` brings it back.
+/// Stop a thread's agent and archive it. `ao thread restore` brings it back.
 ///
 /// Its terminal is closed. A worktree that ao made is removed until the thread comes back: commits
 /// and uncommitted changes are kept, files that git ignores are not.

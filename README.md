@@ -11,7 +11,7 @@ nix profile install  # or add this flake as an input and use packages.${system}.
 
 It needs `tmux`, `git` and `claude` on your `PATH`. `lazygit`, `direnv` and `gh` are used when you have them.
 
-Run `ao` inside tmux. Press `a` to add a project, then `n` to start a thread. For something that belongs to no project, press `N`.
+Run `ao` inside tmux. Press `a` to add a project, then `n` to start a thread. For something that belongs to no project, press `N`. Most of this can be done from a shell too: see [Command line](#command-line).
 
 ## Keys
 
@@ -132,53 +132,53 @@ Claude doesn't ask whether you trust this folder: ao made it, so it marks it as 
 
 `d` stops the agent and archives the thread, after you confirm with `enter`. The sidebar no longer shows it, not even in a search with `/`.
 
-To bring it back, press `A`, find it and press `enter`: the conversation resumes where it was. The search is fuzzy, so `fxlgn` finds "Fix the flaky login test". It looks at names, projects and branches, and for whole words or parts of them in your prompts. With several words, in any order, all of them have to match. You can also ask an agent for the thread, or run `ao thread resume`.
+To bring it back, press `A`, find it and press `enter`: the conversation resumes where it was. The search is fuzzy, so `fxlgn` finds "Fix the flaky login test". It looks at names, projects and branches, and for whole words or parts of them in your prompts. With several words, in any order, all of them have to match. You can also ask an agent for the thread, or run `ao thread restore`.
 
 A worktree that ao made is removed meanwhile, unless another thread works in it. Its branch stays, and its uncommitted changes are saved in the repository. Bringing the thread back makes the worktree again, puts the changes back, unstaged, and runs `post_create`. Files that git ignores are not saved. If the branch was deleted, it is made again; if it got new commits while there are uncommitted changes to put back, the worktree starts detached at the old commit.
-
-From a shell, inside the same tmux server, archiving doesn't ask first:
-
-```sh
-ao thread archive "Fix the flaky login test"  # its name or ID
-ao thread archive                             # the thread you are in, from its agent or terminal
-```
-
-When a worktree can't be saved, it says why and leaves the thread as it was.
-
-```sh
-ao thread resume "Fix the flaky login test"   # its name or ID; works for stopped threads too
-ao thread delete "Fix the flaky login test"   # an archived one, for good
-```
-
-A resumed thread starts in the background and is listed again. Deleting a thread takes its worktree and branch with it, or its scratch folder. If that would lose work that exists nowhere else, it says what and deletes nothing, unless you add `--force`.
-
-### Listing threads in a shell
-
-```sh
-ao thread list        # the open threads: ID, status, project and name
-ao thread list --all  # snoozed, settled and archived ones too
-```
-
-### Threads started by agents
-
-Ask an agent for a new thread and it runs `ao new`; every agent is told about this command, and its own thread's ID, when its session starts. The new thread works in the background, and the one you are looking at stays selected. You can run it in your own shell too, inside the same tmux server:
-
-```sh
-ao new "Fix the flaky login test"
-ao new --worktree "Try the other parser"           # --branch and --base to choose those
-ao new --project app "Update the API client"       # a name or a folder
-ao new --chrome "Check the signup page"            # with Claude in Chrome
-```
-
-It starts in the project of the thread that ran it, or else of the folder you are in, and in that thread's permission mode, or else the configured one. The new agent sees only its prompt, not the conversation it came from.
-
-A thread started with Claude in Chrome keeps it when it is resumed. Without `--chrome`, Claude's own settings decide, also for threads started by one that has it.
 
 ### Importing
 
 `i` lists the Claude Code sessions started in the project's folder, below it, or in one of its git worktrees. The one you pick becomes a stopped thread with its earlier prompts; `enter` resumes it, in the permission mode it last had. Close the session elsewhere first, or two agents will write to the same conversation.
 
 Sessions are left out when they are a thread already, never got a prompt, ran from a script (`claude -p`), or when their folder is gone.
+
+## Command line
+
+Run inside the same tmux server as the sidebar, from your own shell or by an agent. Each command's `--help` says more, such as `ao thread create --help`.
+
+### Threads
+
+```sh
+ao thread create "Fix the flaky login test"             # start one in the background
+ao thread create --worktree "Try the other parser"      # --branch and --base to choose those
+ao thread create --project app "Update the API client"  # a name or a folder
+ao thread create --chrome "Check the signup page"       # with Claude in Chrome
+ao thread list                                          # the open ones: ID, status, project and name
+ao thread list --all                                    # snoozed, settled and archived ones too
+ao thread resume "Fix the flaky login test"             # a stopped one, by name or ID
+ao thread archive "Fix the flaky login test"            # stop it and archive it
+ao thread archive                                       # the thread you are in
+ao thread restore "Fix the flaky login test"            # bring back an archived one
+ao thread delete "Fix the flaky login test"             # an archived one, for good
+```
+
+Ask an agent for a new thread and it runs `ao thread create`; every agent is told about these commands, and its own thread's ID, when its session starts. The new thread works in the background, and the one you are looking at stays selected. It starts in the project of the thread that ran it, or else of the folder you are in, and in that thread's permission mode, or else the configured one. The new agent sees only its prompt, not the conversation it came from.
+
+A thread started with Claude in Chrome keeps it when it is resumed. Without `--chrome`, Claude's own settings decide, also for threads started by one that has it.
+
+Archiving from a shell doesn't ask first. When a worktree can't be saved, it says why and leaves the thread as it was. A restored thread starts in the background and is listed again, with its worktree back as described in [Archiving](#archiving). Deleting a thread takes its worktree and branch with it, or its scratch folder. If that would lose work that exists nowhere else, it says what and deletes nothing, unless you add `--force`.
+
+### Projects
+
+```sh
+ao project create ~/Workspace/app  # or the repository you are in
+ao project list                    # name and folder
+ao project list --all              # archived ones too
+ao project archive app             # a name or a folder, once all its threads are archived
+ao project restore app             # bring back an archived one
+```
+
+Creating a project in the folder of an archived one restores it, and so does starting a thread in it.
 
 ## Status
 

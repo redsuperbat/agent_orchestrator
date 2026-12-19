@@ -39,11 +39,12 @@ const EVENTS: [&str; 10] = [
 /// What the agent is told about ao. Claude keeps this as it was when the session started, so it
 /// can't hold anything that changes, such as where ao is.
 const ABOUT_AO: &str = "This session is a thread in ao, which runs many Claude Code sessions side \
-    by side. When the user asks for a new thread, start it with `ao new \"<prompt>\"`. Its agent \
-    works on its own and sees nothing of this conversation, so put everything it needs in the \
-    prompt. `ao new --help` lists the options, such as a git worktree or another project. Don't \
-    start threads the user didn't ask for. `ao thread --help` shows how to list, archive, resume \
-    and delete threads. Archive or delete one only when the user asks.";
+    by side. When the user asks for a new thread, start it with `ao thread create \"<prompt>\"`. Its \
+    agent works on its own and sees nothing of this conversation, so put everything it needs in the \
+    prompt. `ao thread create --help` lists the options, such as a git worktree or another project. \
+    Don't start threads the user didn't ask for. `ao thread --help` shows how to list, resume, \
+    archive, restore and delete threads, and `ao project --help` how to add, list, archive and \
+    restore projects. Archive or delete one only when the user asks.";
 
 fn about(t: &Thread) -> String {
     format!("{ABOUT_AO} This thread's ID is {}.", t.short_id())
