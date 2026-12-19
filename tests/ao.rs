@@ -28,9 +28,12 @@ impl Tmux {
         };
         std::fs::create_dir(t.path("repo")).unwrap();
         std::fs::create_dir(t.path("home")).unwrap();
+        std::fs::create_dir(t.path("code")).unwrap();
         let fake = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-claude");
+        let code = t.path("code");
         t.configure(&format!(
-            "claude = {fake:?}\nauto_name = false\npost_create = [\"echo ready > setup.txt\"]\n"
+            "claude = {fake:?}\nauto_name = false\npost_create = [\"echo ready > setup.txt\"]\n\
+             project_search = [{code:?}]\n"
         ));
         t.git(&["init", "-q", "-b", "main"]);
         t.git(&["commit", "-qm", "first", "--allow-empty"]);
@@ -1330,6 +1333,46 @@ fn projects_without_threads_come_last() {
     t.keys(&["Tab", "Right"]);
     t.misses("Work in");
     t.keys(&["Escape"]);
+}
+
+#[test]
+fn adding_a_project_searches_for_repositories() {
+    let t = Tmux::shell();
+    let config = std::fs::read_to_string(t.path("home/config.toml")).unwrap();
+    t.configure(&format!("{config}project_search_depth = 2\n"));
+    for repo in [
+        "code/apps/one",
+        "code/two",
+        "code/deep/er/three",
+        "code/.hidden/four",
+    ] {
+        std::fs::create_dir_all(t.path(repo)).unwrap();
+        let mut init = Command::new("git");
+        init.args(["init", "-q"]).current_dir(t.path(repo));
+        assert!(init.status().unwrap().success());
+    }
+    // Not a repository, so only found when typed in.
+    std::fs::create_dir(t.path("code/notes")).unwrap();
+    t.open();
+    t.keys(&["a"]);
+    t.sees("Add a project");
+    // The folder ao runs in comes first.
+    t.wait("repositories", |left, _| {
+        in_order(left, &["/repo", "code/apps/one", "code/two"])
+    });
+    t.misses("three");
+    t.misses("four");
+    t.type_text("two");
+    t.misses("apps/one");
+    t.keys(&["Enter"]);
+    t.sees(" two");
+    // What is listed already is left out.
+    t.keys(&["a"]);
+    t.sees("code/apps/one");
+    t.misses("code/two");
+    t.type_text(&t.path("code/notes"));
+    t.keys(&["Enter"]);
+    t.sees(" notes");
 }
 
 #[test]

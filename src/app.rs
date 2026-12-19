@@ -6,7 +6,7 @@ use crate::{
     db::{self, Db, Lifecycle, Mode, Project, Status, Thread},
     follow_up, fuzzy, git,
     new::{self, New, Worktree},
-    pr,
+    pr, repos,
     session::{self, Session},
     slash,
     tmux::Screen,
@@ -66,7 +66,7 @@ pub enum Modal {
     Help,
     Search(TextArea<'static>),
     Rename(TextArea<'static>),
-    AddProject(TextArea<'static>),
+    AddProject(Box<AddProject>),
     Snooze,
     Copy(Box<CopyList>),
     NewThread(Box<Form>),
@@ -110,6 +110,65 @@ impl CopyList {
     fn search(&mut self) {
         self.found = fuzzy::search(&self.texts, &text(&self.filter));
         self.at = 0;
+    }
+}
+
+/// The git repositories to add a project from.
+pub struct AddProject {
+    pub filter: TextArea<'static>,
+    /// The repository of the folder ao runs in first, then the ones found, by path. Projects
+    /// already listed are left out.
+    repos: Vec<String>,
+    /// What each of them is found by.
+    texts: Vec<fuzzy::Text>,
+    /// Still looking for more.
+    pub loading: bool,
+    /// The repositories that match the filter, best first.
+    found: Vec<usize>,
+    /// The selected one, among those.
+    pub at: usize,
+}
+
+impl AddProject {
+    fn new(repos: Vec<String>) -> Self {
+        let mut add = Self {
+            filter: input(""),
+            repos: Vec::new(),
+            texts: Vec::new(),
+            loading: true,
+            found: Vec::new(),
+            at: 0,
+        };
+        add.extend(repos);
+        add
+    }
+
+    pub fn matches(&self) -> impl Iterator<Item = &String> {
+        self.found.iter().map(|i| &self.repos[*i])
+    }
+
+    fn search(&mut self) {
+        self.found = fuzzy::search(&self.texts, &text(&self.filter));
+        self.at = 0;
+    }
+
+    /// Add these to the list, keeping the selection.
+    fn extend(&mut self, repos: Vec<String>) {
+        let selected = self.matches().nth(self.at).cloned();
+        let new: Vec<String> = repos
+            .into_iter()
+            .filter(|r| !self.repos.contains(r))
+            .collect();
+        for repo in new {
+            // Paths have almost any letters in them.
+            let name = Path::new(&repo).file_name().unwrap_or_default();
+            let text = fuzzy::Text::new(&name.to_string_lossy(), &repos::short(&repo));
+            self.texts.push(text);
+            self.repos.push(repo);
+        }
+        self.search();
+        let at = self.matches().position(|r| Some(r) == selected.as_ref());
+        self.at = at.unwrap_or(0);
     }
 }
 
@@ -284,6 +343,7 @@ impl<T> From<Result<Vec<T>>> for Load<T> {
 
 /// Results from work done in the background.
 enum Job {
+    Repos(Vec<String>),
     Sessions {
         project: i64,
         result: Result<Vec<Session>>,
@@ -775,6 +835,7 @@ impl App {
                 }
                 match &mut self.modal {
                     Some(Modal::Import(i)) => i.at = 0,
+                    Some(Modal::AddProject(a)) => a.search(),
                     Some(Modal::Unarchive(u)) => u.search(),
                     Some(Modal::Copy(c)) => c.search(),
                     _ => {}
@@ -809,11 +870,15 @@ impl App {
             }
             // Terminals turn the wheel into these keys for programs that don't take the mouse.
             (
-                Some(Modal::Import(_) | Modal::Unarchive(_) | Modal::Copy(_)),
+                Some(
+                    Modal::Import(_) | Modal::Unarchive(_) | Modal::Copy(_) | Modal::AddProject(_),
+                ),
                 MouseEventKind::ScrollDown,
             ) => self.handle_key(KeyCode::Down.into()),
             (
-                Some(Modal::Import(_) | Modal::Unarchive(_) | Modal::Copy(_)),
+                Some(
+                    Modal::Import(_) | Modal::Unarchive(_) | Modal::Copy(_) | Modal::AddProject(_),
+                ),
                 MouseEventKind::ScrollUp,
             ) => self.handle_key(KeyCode::Up.into()),
             _ => Ok(()),
@@ -822,7 +887,8 @@ impl App {
 
     fn text_input(&mut self) -> Option<&mut TextArea<'static>> {
         match self.modal.as_mut()? {
-            Modal::Search(i) | Modal::Rename(i) | Modal::AddProject(i) => Some(i),
+            Modal::Search(i) | Modal::Rename(i) => Some(i),
+            Modal::AddProject(a) => Some(&mut a.filter),
             Modal::NewThread(f) => match f.field {
                 Field::Prompt => Some(&mut f.prompt),
                 Field::Branch => Some(&mut f.branch),
@@ -891,11 +957,7 @@ impl App {
             KeyCode::Char('n') => self.new_thread(self.current_project())?,
             KeyCode::Char('N') => self.new_thread(self.projects.len() - 1)?,
             KeyCode::Char('i') => self.import()?,
-            KeyCode::Char('a') => {
-                let here = std::env::current_dir()?.to_string_lossy().into_owned();
-                let path = git::toplevel(&here).unwrap_or(here);
-                self.open(Modal::AddProject(input(&path)))?;
-            }
+            KeyCode::Char('a') => self.add_project()?,
             KeyCode::Char('r') => {
                 let t = self.thread()?;
                 if t.pane_id.is_some() {
@@ -1302,17 +1364,53 @@ impl App {
 
     // Projects and new threads
 
+    /// List the git repositories in the configured folders, the one ao runs in first.
+    fn add_project(&mut self) -> Result<()> {
+        let here = std::env::current_dir()?.to_string_lossy().into_owned();
+        let here = git::toplevel(&here).unwrap_or(here);
+        let listed: HashSet<String> = self.projects.iter().map(|p| p.path.clone()).collect();
+        let new = move |repos: Vec<String>| -> Vec<String> {
+            repos.into_iter().filter(|r| !listed.contains(r)).collect()
+        };
+        let add = AddProject::new(new(vec![here]));
+        self.open(Modal::AddProject(Box::new(add)))?;
+        let (roots, depth) = (
+            self.cfg.project_search.clone(),
+            self.cfg.project_search_depth,
+        );
+        let done = self.jobs.0.clone();
+        // A home folder can take a moment.
+        std::thread::spawn(move || {
+            let _ = done.send(Job::Repos(new(repos::find(&roots, depth))));
+        });
+        Ok(())
+    }
+
     fn project_key(&mut self, key: KeyEvent) -> Result<()> {
-        let Some(Modal::AddProject(field)) = &mut self.modal else {
+        let Some(Modal::AddProject(add)) = &mut self.modal else {
             return Ok(());
         };
+        if let Some(at) = pick(key, add.at, add.found.len()) {
+            add.at = at;
+            return Ok(());
+        }
         match key.code {
             KeyCode::Esc => self.close_modal(),
             KeyCode::Enter => {
-                let path = std::fs::canonicalize(config::expand_home(&text(field)))
-                    .ok()
-                    .filter(|p| p.is_dir())
-                    .ok_or_else(|| eyre!("there is no such folder"))?;
+                // A folder can be typed in, also one that isn't a repository.
+                let typed = text(&add.filter);
+                let typed = Some(typed.trim())
+                    .filter(|t| t.starts_with(['/', '~', '.']))
+                    .and_then(|t| std::fs::canonicalize(config::expand_home(t)).ok())
+                    .filter(|p| p.is_dir());
+                let path = match typed {
+                    Some(path) => path,
+                    None => match add.matches().nth(add.at) {
+                        Some(repo) => repo.into(),
+                        None if add.filter.is_empty() => bail!("there are no repositories"),
+                        None => bail!("nothing matches, and there is no such folder"),
+                    },
+                };
                 let name = path.file_name().unwrap_or(path.as_os_str());
                 let id = self
                     .db
@@ -1322,7 +1420,9 @@ impl App {
                 self.refresh()
             }
             _ => {
-                field.input(key);
+                if add.filter.input(key) {
+                    add.search();
+                }
                 Ok(())
             }
         }
@@ -1758,6 +1858,13 @@ impl App {
                 Ok(())
             }
             Job::Opened(result) => result,
+            Job::Repos(repos) => {
+                if let Some(Modal::AddProject(add)) = &mut self.modal {
+                    add.extend(repos);
+                    add.loading = false;
+                }
+                Ok(())
+            }
         }
     }
 }

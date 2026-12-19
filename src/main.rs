@@ -13,6 +13,7 @@ mod hook;
 mod list;
 mod new;
 mod pr;
+mod repos;
 mod resume;
 mod run;
 mod session;

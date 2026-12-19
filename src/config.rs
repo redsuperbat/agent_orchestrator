@@ -25,6 +25,10 @@ pub struct Config {
     pub auto_follow_up: bool,
     /// Shell commands run in every new worktree, before Claude starts.
     pub post_create: Vec<String>,
+    /// Folders searched for git repositories when adding a project.
+    pub project_search: Vec<String>,
+    /// How many folders below those the search goes.
+    pub project_search_depth: usize,
     /// Per-project settings, by the project's path.
     pub project: HashMap<String, ProjectConfig>,
 }
@@ -45,6 +49,8 @@ impl Default for Config {
             auto_name: true,
             auto_follow_up: true,
             post_create: Vec::new(),
+            project_search: vec!["~".into()],
+            project_search_depth: 3,
             project: HashMap::new(),
         }
     }

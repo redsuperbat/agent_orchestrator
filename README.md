@@ -24,7 +24,7 @@ Run `ao` inside tmux. Press `a` to add a project, then `n` to start a thread. Fo
 | `n` | New thread, optionally in a new worktree or with Claude in Chrome |
 | `N` | New thread without a project |
 | `i` | Import a Claude Code session as a thread |
-| `a` | Add a project |
+| `a` | Add a project: search the git repositories in `project_search`, or type a folder |
 | `l` | Open lazygit in the thread's folder |
 | `e` | Run `$EDITOR` in the thread's folder, or an empty project's |
 | `c` | Edit ao's config in `$EDITOR` |
@@ -38,7 +38,7 @@ Run `ao` inside tmux. Press `a` to add a project, then `n` to start a thread. Fo
 | `z` | Snooze; again to wake. It also wakes when it needs you |
 | `v` | List snoozed and settled threads too |
 | `/` | Search titles, branches, projects and prompts |
-| `d` | Archive the thread, or remove an empty project |
+| `d` | Archive the thread, or an empty project. Adding the project again brings it back |
 | `A` | Search archived threads, to bring one back |
 | `q` | Quit; agents and terminals keep running |
 
@@ -204,6 +204,8 @@ sidebar_width = 34
 auto_name = true            # keep threads named after their work
 auto_follow_up = true       # have agents follow up by themselves
 post_create = ["git submodule update --init"]  # run in every new worktree
+project_search = ["~"]      # folders that a searches for git repositories
+project_search_depth = 3    # how many folders below them it looks
 
 [project."~/Workspace/app"]
 post_create = ["npm ci"]  # replaces the list above

@@ -1,11 +1,11 @@
-//! Fuzzy search in threads.
+//! Fuzzy search in threads and the like.
 
 use nucleo_matcher::{
     Config, Matcher, Utf32String,
     pattern::{Atom, AtomKind, CaseMatching, Normalization},
 };
 
-/// What a thread is found by.
+/// What a thread, or the like, is found by.
 pub struct Text {
     /// Short texts, such as its name. The letters of a word can be spread out in them.
     names: Utf32String,
