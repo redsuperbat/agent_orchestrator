@@ -34,6 +34,7 @@ Run `ao` inside tmux. Press `a` to add a project, then `n` to start a thread. Fo
 | `r` / `x` | Resume / stop the agent |
 | `R` | Have Claude name the thread after what it is working on |
 | `E` | Edit the name |
+| `m` | Move the thread to another folder: pick a worktree, project or repository, or type one |
 | `s` | Settle a finished thread; again to undo |
 | `z` | Snooze; again to wake. It also wakes when it needs you |
 | `v` | List snoozed and settled threads too |
@@ -128,6 +129,12 @@ Each one gets an empty folder of its own, in `~/.local/share/agent_orchestrator/
 
 Claude doesn't ask whether you trust this folder: ao made it, so it marks it as trusted in Claude's `~/.claude.json`.
 
+### Moving to another folder
+
+`m` has a thread work in another folder, such as one of your own worktrees or another project. The conversation goes on there: an agent that runs is started again in the new folder, so it has to be done with its turn. The thread moves to the project the folder is in, and otherwise stays in its own. Claude asks whether you trust the folder when it doesn't know it yet.
+
+Only the thread moves, no files. A worktree that ao made for it stays where it is, with its branch, and is yours to remove from then on. An open terminal stays in the old folder too, until you leave its shell.
+
 ### Archiving
 
 `d` stops the agent and archives the thread, after you confirm with `enter`. The sidebar no longer shows it, not even in a search with `/`.
@@ -156,6 +163,7 @@ ao thread create --chrome "Check the signup page"       # with Claude in Chrome
 ao thread list                                          # the open ones: ID, status, project and name
 ao thread list --all                                    # snoozed, settled and archived ones too
 ao thread resume "Fix the flaky login test"             # a stopped one, by name or ID
+ao thread move "Fix the flaky login test" ~/other       # have it work in another folder
 ao thread archive "Fix the flaky login test"            # stop it and archive it
 ao thread archive                                       # the thread you are in
 ao thread restore "Fix the flaky login test"            # bring back an archived one

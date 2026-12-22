@@ -14,6 +14,7 @@ mod list;
 mod new;
 mod pr;
 mod project;
+mod relocate;
 mod repos;
 mod resume;
 mod run;
@@ -67,6 +68,7 @@ enum ThreadCommand {
     Create(new::Args),
     List(list::Args),
     Resume(resume::Args),
+    Move(relocate::Args),
     Archive(archive::Args),
     Restore(resume::RestoreArgs),
     Delete(delete::Args),
@@ -103,6 +105,10 @@ fn main() -> Result<()> {
         Some(Command::Thread(ThreadCommand::Resume(args))) => {
             plain_errors()?;
             resume::run(&args)
+        }
+        Some(Command::Thread(ThreadCommand::Move(args))) => {
+            plain_errors()?;
+            relocate::run(&args)
         }
         Some(Command::Thread(ThreadCommand::Restore(args))) => {
             plain_errors()?;

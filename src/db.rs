@@ -173,6 +173,14 @@ impl Thread {
         &self.id[..8]
     }
 
+    /// The agent is doing something, or about to.
+    pub fn is_busy(&self) -> bool {
+        matches!(
+            self.status,
+            Status::Working | Status::Background | Status::Waiting | Status::Starting
+        )
+    }
+
     pub fn needs_you(&self, now: i64) -> bool {
         match self.status {
             Status::Waiting => true,
@@ -761,6 +769,23 @@ impl Db {
             "UPDATE follow_ups SET pending = 0 WHERE thread_id = ? AND pending",
             [id],
         )?;
+        Ok(())
+    }
+
+    /// The thread works in this folder from now on, which isn't a worktree of its own. That brings
+    /// back the project, if it was archived.
+    pub fn relocate(&self, id: &str, project_id: i64, cwd: &str) -> Result<()> {
+        let tx = self.0.unchecked_transaction()?;
+        tx.execute(
+            "UPDATE threads SET project_id = ?, cwd = ?, branch = NULL, base_ref = NULL, \
+             owns_worktree = 0, needs_setup = 0 WHERE id = ?",
+            params![project_id, cwd, id],
+        )?;
+        tx.execute(
+            "UPDATE projects SET archived = 0 WHERE id = ? AND archived",
+            [project_id],
+        )?;
+        tx.commit()?;
         Ok(())
     }
 

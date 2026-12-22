@@ -2402,6 +2402,103 @@ fn a_terminal_needs_a_thread() {
     assert_eq!(t.panes(), 2);
 }
 
+// Moving to another folder
+
+#[test]
+fn a_thread_moves_to_another_project_and_goes_on_there() {
+    let t = Tmux::start();
+    std::fs::create_dir_all(t.path("code/other/sub")).unwrap();
+    t.ao_says(&format!("project create {}", t.path("code/other")), "Added");
+    t.thread("alpha");
+    let session = session_id(&t);
+    t.keys(&["m"]);
+    t.sees("Move \"alpha\" to");
+    // Not the folder it is in.
+    t.wait("the other project", |left, _| {
+        let list = left.split("Move \"alpha\"").nth(1).unwrap_or_default();
+        list.contains("code/other") && !list.contains("/repo ")
+    });
+    t.type_text("nowhere");
+    t.sees("No matches");
+    t.keys(&["Enter"]);
+    t.sees("there is no such folder");
+    t.keys(&["BSpace"; 7]);
+    t.sees("code/other");
+    t.keys(&["Enter"]);
+    t.misses("Move \"alpha\"");
+    t.agent_says("fake resume");
+    t.agent_says(&format!("session {session}"));
+    t.wait("its new project", |left, _| {
+        in_project(left, "● alpha", "other")
+    });
+    t.tell("write one");
+    t.agent_says("did write one");
+    assert!(Path::new(&t.path("code/other/written.txt")).exists());
+
+    // A stopped one stays stopped, and a typed folder is taken too.
+    t.sees("✓ alpha");
+    t.keys(&["x"]);
+    t.sees("○ alpha");
+    t.keys(&["m"]);
+    t.sees("Move \"alpha\" to");
+    t.type_text(&t.path("code/other/sub"));
+    t.keys(&["Enter"]);
+    t.misses("Move \"alpha\"");
+    t.wait("the same project", |left, _| {
+        in_project(left, "○ alpha", "other")
+    });
+    t.keys(&["r"]);
+    t.agent_says("fake resume");
+    t.tell("write two");
+    t.agent_says("did write two");
+    assert!(Path::new(&t.path("code/other/sub/written.txt")).exists());
+}
+
+#[test]
+fn a_shell_moves_a_thread_and_its_worktree_stays() {
+    let t = Tmux::start();
+    t.begin_in_worktree("alpha");
+    t.agent_says("did alpha");
+    t.sees("✓ alpha");
+    let worktree = t.path("repo__worktrees/alpha");
+    let repo = t.path("repo");
+    t.ao_says("thread move alpha /no/such", "there is no folder /no/such");
+    t.ao_says(&format!("thread move alpha {worktree}"), "already");
+    let out = t.ao(&format!("thread move alpha {repo}"));
+    assert!(out.contains(&format!("Moved \"alpha\" to {repo}")), "{out}");
+    assert!(out.contains(&format!("remove now: {worktree}")), "{out}");
+    t.agent_says("fake resume");
+    t.sees("● alpha");
+    t.tell("write one");
+    t.agent_says("did write one");
+    assert!(Path::new(&t.path("repo/written.txt")).exists());
+
+    // A worktree it only moved to is not ao's to remove, and belongs to the same project.
+    t.sees("✓ alpha");
+    t.ao_says(&format!("thread move alpha {worktree}"), "Moved");
+    t.wait("the same project", |left, _| {
+        in_project(left, "● alpha", "repo")
+    });
+    t.archive("alpha");
+    t.misses("● alpha");
+    t.ao_says(&format!("thread move alpha {repo}"), "is archived");
+    t.ao_says("thread delete alpha", "Deleted");
+    assert!(Path::new(&worktree).join("setup.txt").exists());
+    assert!(t.git(&["branch"]).contains("alpha"));
+}
+
+#[test]
+fn a_busy_thread_does_not_move() {
+    let t = Tmux::start();
+    t.begin("wait");
+    t.wait("work", |left, _| in_order(left, &["Working", "wait"]));
+    t.ao_says(&format!("thread move wait {}", t.path("code")), "is busy");
+    t.keys(&["m"]);
+    t.sees("the agent is busy");
+    t.write("go", b"");
+    t.agent_says("did wait");
+}
+
 // Worktrees
 
 #[test]

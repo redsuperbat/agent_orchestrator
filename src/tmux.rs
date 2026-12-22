@@ -10,6 +10,7 @@ use color_eyre::{
 use std::{
     collections::HashMap,
     process::{Command, Stdio},
+    time::Duration,
 };
 
 const SESSION: &str = "ao-agents";
@@ -425,6 +426,37 @@ fn size(pane: &str) -> Result<String> {
 
 /// Start a thread's agent in a window of its own, and return its pane.
 pub fn start(thread: &str, name: &str, cwd: &str, size: &str) -> Result<String> {
+    // The agents' session ends with its last window, and is made when there is none. The sidebar
+    // can do either at any moment, such as when the agent it shows was just ended.
+    let mut tries = 0;
+    let pane = loop {
+        match open_window(thread, name, cwd, size) {
+            Err(_) if tries < 3 => std::thread::sleep(Duration::from_millis(50)),
+            result => break result?,
+        }
+        tries += 1;
+    };
+    // A finished agent's pane stays until we have swapped it out, so the layout holds.
+    tmux(&[
+        "set",
+        "-p",
+        "-t",
+        &pane,
+        THREAD_TAG,
+        thread,
+        ";",
+        "set",
+        "-p",
+        "-t",
+        &pane,
+        "remain-on-exit",
+        "on",
+    ])?;
+    Ok(pane)
+}
+
+/// Run a thread's agent in a new window of the agents' session, and return its pane.
+fn open_window(thread: &str, name: &str, cwd: &str, size: &str) -> Result<String> {
     let id = format!("{THREAD_VAR}={thread}");
     let env = home_env();
     let name: String = name.chars().take(24).collect();
@@ -452,24 +484,7 @@ pub fn start(thread: &str, name: &str, cwd: &str, size: &str) -> Result<String> 
         args.extend(["-e", env]);
     }
     args.extend([ao.as_str(), "run", thread]);
-    let pane = tmux(&args)?;
-    // A finished agent's pane stays until we have swapped it out, so the layout holds.
-    tmux(&[
-        "set",
-        "-p",
-        "-t",
-        &pane,
-        THREAD_TAG,
-        thread,
-        ";",
-        "set",
-        "-p",
-        "-t",
-        &pane,
-        "remain-on-exit",
-        "on",
-    ])?;
-    Ok(pane)
+    tmux(&args)
 }
 
 /// The panes with an agent that still runs.
@@ -479,13 +494,18 @@ pub fn agents() -> Result<Vec<String>> {
     Ok(panes.into_iter().map(|p| p.id).collect())
 }
 
+/// End an agent from outside the sidebar, which repairs its own layout.
+pub fn kill(pane: &str) {
+    // Gone already is fine.
+    let _ = tmux(&["kill-pane", "-t", pane]);
+}
+
 /// End a thread's agent and terminal from outside the sidebar, which repairs its own layout.
 pub fn end(thread: &str) -> Result<()> {
     let is_its = |id: &Option<String>| id.as_deref() == Some(thread);
     for p in panes()? {
         if is_its(&p.thread) || is_its(&p.terminal) {
-            // Gone already is fine.
-            let _ = tmux(&["kill-pane", "-t", &p.id]);
+            kill(&p.id);
         }
     }
     Ok(())

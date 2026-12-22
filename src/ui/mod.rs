@@ -2,7 +2,7 @@
 
 use crate::{
     app::{
-        AddProject, App, Archive, CopyList, Field, Form, Import, Load, Modal, Row, Unarchive,
+        App, Archive, CopyList, Field, Folders, Form, Import, Load, Modal, Row, Unarchive,
         snooze_options,
     },
     db::{self, Group, Lifecycle, Project, Status, Thread},
@@ -42,6 +42,7 @@ const KEYS: &[(&str, &str)] = &[
     ("x", "stop the agent"),
     ("R", "name it after what it is working on"),
     ("E", "edit the name"),
+    ("m", "move the thread to another folder"),
     ("s", "settle: done with it; again to undo"),
     ("z", "snooze; again to wake"),
     ("y", "copy the thread's id, name, branch, folder…"),
@@ -59,7 +60,11 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     draw_footer(f, app, footer);
     match &app.modal {
         Some(Modal::Help) => draw_help(f, area),
-        Some(Modal::AddProject(add)) => draw_add_project(f, area, app, add),
+        Some(Modal::AddProject(add)) => draw_folders(f, area, app, " Add a project ", "add", add),
+        Some(Modal::Move(m)) => {
+            let title = format!(" Move \"{}\" to ", shorten(&m.thread.title, 60));
+            draw_folders(f, area, app, &title, "move", &m.folders);
+        }
         Some(Modal::NewThread(form)) => draw_form(f, area, app, form),
         Some(Modal::Import(i)) => draw_import(f, area, app, i),
         Some(Modal::Archive(a)) => draw_archive(f, area, a),
@@ -494,22 +499,23 @@ fn draw_import(f: &mut Frame, area: Rect, app: &App, import: &Import) {
     );
 }
 
-fn draw_add_project(f: &mut Frame, area: Rect, app: &App, add: &AddProject) {
-    let none = add.matches().next().is_none();
+/// Draw a list of folders to pick one from, or type another. `verb` is what enter does.
+fn draw_folders(f: &mut Frame, area: Rect, app: &App, title: &str, verb: &str, folders: &Folders) {
+    let none = folders.matches().next().is_none();
     let note = match () {
         _ if !none => "".into(),
-        _ if add.loading => "Looking for git repositories…".fg(DIM),
-        _ if add.filter.is_empty() => "No git repositories: type a folder".fg(DIM),
+        _ if folders.loading => "Looking for git repositories…".fg(DIM),
+        _ if folders.filter.is_empty() => "No git repositories: type a folder".fg(DIM),
         _ => "No matches: type a folder, starting with / or ~".fg(DIM),
     };
-    let paths: Vec<String> = add.matches().map(|r| repos::short(r)).collect();
+    let paths: Vec<String> = folders.matches().map(|r| repos::short(r)).collect();
     let choices = paths
         .iter()
         .map(|p| (String::new(), p.as_str(), String::new()));
-    let keys = "type to search, or a folder · ↑↓ select · enter add · esc cancel";
-    let keys = hint(app, keys);
-    let title = " Add a project ";
-    draw_picker(f, area, title, &add.filter, note, choices, add.at, keys);
+    let keys = format!("type to search, or a folder · ↑↓ select · enter {verb} · esc cancel");
+    let keys = hint(app, &keys);
+    let (filter, at) = (&folders.filter, folders.at);
+    draw_picker(f, area, title, filter, note, choices, at, keys);
 }
 
 fn draw_unarchive(f: &mut Frame, area: Rect, app: &App, list: &Unarchive) {

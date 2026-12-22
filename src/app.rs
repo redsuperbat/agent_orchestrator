@@ -6,7 +6,7 @@ use crate::{
     db::{self, Db, Lifecycle, Mode, Project, Status, Thread},
     follow_up, fuzzy, git,
     new::{self, New, Worktree},
-    pr, repos,
+    pr, relocate, repos,
     session::{self, Session},
     slash,
     tmux::Screen,
@@ -66,7 +66,8 @@ pub enum Modal {
     Help,
     Search(TextArea<'static>),
     Rename(TextArea<'static>),
-    AddProject(Box<AddProject>),
+    AddProject(Box<Folders>),
+    Move(Box<Move>),
     Snooze,
     Copy(Box<CopyList>),
     NewThread(Box<Form>),
@@ -113,23 +114,28 @@ impl CopyList {
     }
 }
 
-/// The git repositories to add a project from.
-pub struct AddProject {
+/// Where to move a thread.
+pub struct Move {
+    pub thread: Thread,
+    pub folders: Folders,
+}
+
+/// Folders to pick one from, for a new project or to move a thread to.
+pub struct Folders {
     pub filter: TextArea<'static>,
-    /// The repository of the folder ao runs in first, then the ones found, by path. Projects
-    /// already listed are left out.
+    /// The likely ones first, then the git repositories found, by path.
     repos: Vec<String>,
     /// What each of them is found by.
     texts: Vec<fuzzy::Text>,
     /// Still looking for more.
     pub loading: bool,
-    /// The repositories that match the filter, best first.
+    /// The ones that match the filter, best first.
     found: Vec<usize>,
     /// The selected one, among those.
     pub at: usize,
 }
 
-impl AddProject {
+impl Folders {
     fn new(repos: Vec<String>) -> Self {
         let mut add = Self {
             filter: input(""),
@@ -145,6 +151,22 @@ impl AddProject {
 
     pub fn matches(&self) -> impl Iterator<Item = &String> {
         self.found.iter().map(|i| &self.repos[*i])
+    }
+
+    /// The folder that is typed in, which doesn't have to be a repository, or else the selected
+    /// one.
+    fn chosen(&self) -> Result<String> {
+        let typed = text(&self.filter);
+        if typed.starts_with(['/', '~', '.'])
+            && let Ok(dir) = relocate::folder(&typed)
+        {
+            return Ok(dir);
+        }
+        match self.matches().nth(self.at) {
+            Some(repo) => Ok(repo.clone()),
+            None if self.filter.is_empty() => bail!("there are no repositories"),
+            None => bail!("nothing matches, and there is no such folder"),
+        }
     }
 
     fn search(&mut self) {
@@ -836,6 +858,7 @@ impl App {
                 match &mut self.modal {
                     Some(Modal::Import(i)) => i.at = 0,
                     Some(Modal::AddProject(a)) => a.search(),
+                    Some(Modal::Move(m)) => m.folders.search(),
                     Some(Modal::Unarchive(u)) => u.search(),
                     Some(Modal::Copy(c)) => c.search(),
                     _ => {}
@@ -871,13 +894,21 @@ impl App {
             // Terminals turn the wheel into these keys for programs that don't take the mouse.
             (
                 Some(
-                    Modal::Import(_) | Modal::Unarchive(_) | Modal::Copy(_) | Modal::AddProject(_),
+                    Modal::Import(_)
+                    | Modal::Unarchive(_)
+                    | Modal::Copy(_)
+                    | Modal::AddProject(_)
+                    | Modal::Move(_),
                 ),
                 MouseEventKind::ScrollDown,
             ) => self.handle_key(KeyCode::Down.into()),
             (
                 Some(
-                    Modal::Import(_) | Modal::Unarchive(_) | Modal::Copy(_) | Modal::AddProject(_),
+                    Modal::Import(_)
+                    | Modal::Unarchive(_)
+                    | Modal::Copy(_)
+                    | Modal::AddProject(_)
+                    | Modal::Move(_),
                 ),
                 MouseEventKind::ScrollUp,
             ) => self.handle_key(KeyCode::Up.into()),
@@ -889,6 +920,7 @@ impl App {
         match self.modal.as_mut()? {
             Modal::Search(i) | Modal::Rename(i) => Some(i),
             Modal::AddProject(a) => Some(&mut a.filter),
+            Modal::Move(m) => Some(&mut m.folders.filter),
             Modal::NewThread(f) => match f.field {
                 Field::Prompt => Some(&mut f.prompt),
                 Field::Branch => Some(&mut f.branch),
@@ -931,6 +963,7 @@ impl App {
             Some(Modal::Search(_)) => self.search_key(key),
             Some(Modal::Rename(_)) => self.rename_key(key),
             Some(Modal::AddProject(_)) => self.project_key(key),
+            Some(Modal::Move(_)) => self.move_key(key),
             Some(Modal::Snooze) => self.snooze_key(key),
             Some(Modal::Copy(_)) => self.copy_key(key),
             Some(Modal::NewThread(_)) => self.form_key(key),
@@ -977,6 +1010,7 @@ impl App {
                 let title = self.thread()?.title;
                 self.open(Modal::Rename(input(&title)))?;
             }
+            KeyCode::Char('m') => self.move_thread()?,
             KeyCode::Char('s') => self.settle()?,
             KeyCode::Char('z') => {
                 let t = self.thread()?;
@@ -1085,7 +1119,7 @@ impl App {
         if tasks.is_empty() {
             bail!("nothing to follow up on");
         }
-        if is_busy(t) {
+        if t.is_busy() {
             bail!("the agent is busy: let it finish, or stop it with x");
         }
         self.db
@@ -1114,7 +1148,7 @@ impl App {
             };
             let watched = self.viewed && shown.as_ref() == Some(id);
             if t.follow_up.is_none()
-                || is_busy(&t)
+                || t.is_busy()
                 || watched
                 || t.auto_follow_ups >= AUTO_FOLLOW_UPS
             {
@@ -1162,10 +1196,7 @@ impl App {
             self.db.activate(&t.id)?;
             return self.refresh();
         }
-        if matches!(
-            t.status,
-            Status::Working | Status::Background | Status::Waiting | Status::Starting
-        ) {
+        if t.is_busy() {
             bail!("the agent is still busy: stop it with x first");
         }
         self.db.settle(&t.id)?;
@@ -1372,8 +1403,14 @@ impl App {
         let new = move |repos: Vec<String>| -> Vec<String> {
             repos.into_iter().filter(|r| !listed.contains(r)).collect()
         };
-        let add = AddProject::new(new(vec![here]));
+        let add = Folders::new(new(vec![here]));
         self.open(Modal::AddProject(Box::new(add)))?;
+        self.find_repos(new);
+        Ok(())
+    }
+
+    /// Look for the git repositories in the configured folders, for the list that is open.
+    fn find_repos(&self, wanted: impl Fn(Vec<String>) -> Vec<String> + Send + 'static) {
         let (roots, depth) = (
             self.cfg.project_search.clone(),
             self.cfg.project_search_depth,
@@ -1381,9 +1418,72 @@ impl App {
         let done = self.jobs.0.clone();
         // A home folder can take a moment.
         std::thread::spawn(move || {
-            let _ = done.send(Job::Repos(new(repos::find(&roots, depth))));
+            let _ = done.send(Job::Repos(wanted(repos::find(&roots, depth))));
         });
+    }
+
+    /// List the folders the selected thread can move to: its repository's worktrees first, then
+    /// the projects, then other repositories.
+    fn move_thread(&mut self) -> Result<()> {
+        let thread = self.thread()?;
+        // Asked now too, before the user picks a folder for nothing.
+        relocate::check(&thread, thread.pane_id.is_some(), "")?;
+        let project = self.db.project_of(&thread.id)?;
+        let mut likely = git::worktrees(&project.path);
+        let projects = self.projects.iter().filter(|p| p.id != self.scratch);
+        likely.extend(projects.map(|p| p.path.clone()));
+        let cwd = thread.cwd.clone();
+        let others = move |dirs: Vec<String>| -> Vec<String> {
+            let mut seen = HashSet::from([cwd.clone()]);
+            let mut dirs = dirs;
+            dirs.retain(|d| Path::new(d).is_dir() && seen.insert(d.clone()));
+            dirs
+        };
+        let folders = Folders::new(others(likely));
+        self.open(Modal::Move(Box::new(Move { thread, folders })))?;
+        self.find_repos(others);
         Ok(())
+    }
+
+    fn move_key(&mut self, key: KeyEvent) -> Result<()> {
+        let Some(Modal::Move(m)) = &mut self.modal else {
+            return Ok(());
+        };
+        let folders = &mut m.folders;
+        if let Some(at) = pick(key, folders.at, folders.found.len()) {
+            folders.at = at;
+            return Ok(());
+        }
+        match key.code {
+            KeyCode::Esc => self.close_modal(),
+            KeyCode::Enter => {
+                let dir = folders.chosen()?;
+                // It may have changed since the list was opened.
+                let t = self.db.thread(&m.thread.id)?;
+                let t = t.ok_or_else(|| eyre!("the thread is gone"))?;
+                let runs = t.pane_id.is_some();
+                relocate::check(&t, runs, &dir)?;
+                self.close_modal()?;
+                if runs {
+                    self.stop(&t)?;
+                }
+                relocate::relocate(&self.db, &t, &dir)?;
+                self.selected = Some(Sel::Thread(t.id));
+                self.refresh()?;
+                if runs {
+                    let t = self.thread()?;
+                    self.launch(&t)?;
+                }
+                self.say(format!("Moved to {}", repos::short(&dir)));
+                Ok(())
+            }
+            _ => {
+                if folders.filter.input(key) {
+                    folders.search();
+                }
+                Ok(())
+            }
+        }
     }
 
     fn project_key(&mut self, key: KeyEvent) -> Result<()> {
@@ -1397,24 +1497,9 @@ impl App {
         match key.code {
             KeyCode::Esc => self.close_modal(),
             KeyCode::Enter => {
-                // A folder can be typed in, also one that isn't a repository.
-                let typed = text(&add.filter);
-                let typed = Some(typed.trim())
-                    .filter(|t| t.starts_with(['/', '~', '.']))
-                    .and_then(|t| std::fs::canonicalize(config::expand_home(t)).ok())
-                    .filter(|p| p.is_dir());
-                let path = match typed {
-                    Some(path) => path,
-                    None => match add.matches().nth(add.at) {
-                        Some(repo) => repo.into(),
-                        None if add.filter.is_empty() => bail!("there are no repositories"),
-                        None => bail!("nothing matches, and there is no such folder"),
-                    },
-                };
-                let name = path.file_name().unwrap_or(path.as_os_str());
-                let id = self
-                    .db
-                    .add_project(&name.to_string_lossy(), &path.to_string_lossy())?;
+                let path = add.chosen()?;
+                let name = Path::new(&path).file_name().unwrap_or(path.as_ref());
+                let id = self.db.add_project(&name.to_string_lossy(), &path)?;
                 self.close_modal()?;
                 self.selected = Some(Sel::Project(id));
                 self.refresh()
@@ -1859,22 +1944,17 @@ impl App {
             }
             Job::Opened(result) => result,
             Job::Repos(repos) => {
-                if let Some(Modal::AddProject(add)) = &mut self.modal {
-                    add.extend(repos);
-                    add.loading = false;
-                }
+                let folders = match &mut self.modal {
+                    Some(Modal::AddProject(add)) => add,
+                    Some(Modal::Move(m)) => &mut m.folders,
+                    _ => return Ok(()),
+                };
+                folders.extend(repos);
+                folders.loading = false;
                 Ok(())
             }
         }
     }
-}
-
-/// The agent is doing something, or about to.
-fn is_busy(t: &Thread) -> bool {
-    matches!(
-        t.status,
-        Status::Working | Status::Background | Status::Waiting | Status::Starting
-    )
 }
 
 fn config_changed() -> Option<SystemTime> {
