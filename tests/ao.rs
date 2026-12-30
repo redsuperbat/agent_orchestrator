@@ -2382,6 +2382,77 @@ fn a_review_wakes_a_settled_thread_until_the_user_takes_over() {
 }
 
 #[test]
+fn the_agent_is_told_once_when_its_pull_request_is_approved() {
+    let t = start_with_browser("");
+    let blue = 4;
+    let says = |decision: &str, latest: &[&str], setback: &str| {
+        let list = |key: &str, values: &[&str]| {
+            let nodes: Vec<String> = values
+                .iter()
+                .map(|v| format!(r#"{{"{key}":"{v}"}}"#))
+                .collect();
+            format!(r#"{{"nodes":[{}]}}"#, nodes.join(","))
+        };
+        let setbacks: &[&str] = if setback.is_empty() { &[] } else { &[setback] };
+        let more = format!(
+            r#""reviewDecision":{decision},"latestOpinionatedReviews":{},"setbacks":{},"reviews":"#,
+            list("state", latest),
+            list("id", setbacks),
+        );
+        let answer = pull_request("a0", "SUCCESS", "MERGEABLE", &[]);
+        github_says(&t, &answer.replace(r#""reviews":"#, &more));
+    };
+    let agent = || t.run(&["capture-pane", "-p", "-t", "main:0.1"]);
+    let told = "did Pull request https://github.com/o/r/pull/12 was approved.";
+
+    says(r#""REVIEW_REQUIRED""#, &["APPROVED"], "");
+    t.thread("alpha");
+    t.session("repo", &session_id(&t), &[&pr_link(12), ""]);
+    t.wait("blue", |_, _| color(&t, "#12") == Some(blue));
+    t.thread("beta");
+    reopen(&t);
+    t.wait("blue", |_, _| color(&t, "#12") == Some(blue));
+    t.click("alpha");
+    t.agent_says("did alpha");
+    assert!(!agent().contains(told));
+    t.click("beta");
+    t.agent_says("did beta");
+
+    says(r#""APPROVED""#, &["APPROVED", "APPROVED"], "");
+    // Times are in seconds: alpha comes back after beta's turn ended.
+    std::thread::sleep(Duration::from_millis(1100));
+    reopen(&t);
+    t.wait("alpha back on top", |left, _| {
+        in_order(left, &["alpha", "beta"])
+    });
+    t.click("alpha");
+    t.agent_says(told);
+
+    // From here on it is left to the user, which shows what counts as news.
+    t.keys(&["q"]);
+    t.wait("sidebar gone", |_, _| t.panes() == 1);
+    manual_follow_up(&t);
+    // One more approval is none.
+    says(r#""APPROVED""#, &["APPROVED", "APPROVED", "APPROVED"], "");
+    t.open();
+    t.wait("blue", |_, _| color(&t, "#12") == Some(blue));
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(!sidebar(&t).contains("approved"));
+
+    // Nor is one next to a request for changes, where no reviews are required.
+    says("null", &["APPROVED", "CHANGES_REQUESTED"], "r1");
+    reopen(&t);
+    t.wait("blue", |_, _| color(&t, "#12") == Some(blue));
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(!sidebar(&t).contains("approved"));
+
+    // Once that is out of the way, it is approved again.
+    says("null", &["APPROVED", "APPROVED"], "r1");
+    reopen(&t);
+    t.sees("approved");
+}
+
+#[test]
 fn agents_follow_up_by_themselves_a_few_times_in_a_row() {
     let t = start_with_browser("");
     let red = 1;

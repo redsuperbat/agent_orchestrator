@@ -142,16 +142,18 @@ pub enum State {
 /// Follow-ups from pull requests go by this name.
 pub const SOURCE: &str = "pr";
 
-/// Something in a pull request that its thread's agent can take care of.
+/// Something in a pull request that its thread's agent can take care of, or should know.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Need {
     Conflicts,
     Checks,
     Review,
+    Approved,
 }
 
 impl Need {
-    /// `of` says which time it happened: a commit, or a review.
+    /// `of` says which time it happened: a commit, or a review. For an approval, that is the last
+    /// review that stood in its way, if any.
     fn item(self, url: &str, of: &str) -> Item {
         let (name, label, task) = match self {
             Self::Conflicts => (
@@ -182,6 +184,11 @@ impl Need {
                      reply where you disagree."
                 ),
             ),
+            Self::Approved => (
+                "approved",
+                "approved",
+                format!("Pull request {url} was approved."),
+            ),
         };
         Item {
             key: format!("{name}:{of}"),
@@ -211,11 +218,21 @@ struct Details {
     author: Value,
     #[serde(default)]
     reviews: Value,
+    /// None where the repository doesn't require reviews.
+    review_decision: Option<String>,
+    /// The last approval or request for changes of each reviewer who can write.
+    #[serde(default)]
+    latest_opinionated_reviews: Value,
+    /// The last review that asked for changes, or was dismissed.
+    #[serde(default)]
+    setbacks: Value,
 }
 
 const DETAILS: &str = "fragment details on PullRequest { state isDraft mergeable mergeStateStatus \
     author { login } commits(last: 1) { nodes { commit { oid statusCheckRollup { state } } } } \
-    reviews(last: 20, states: [CHANGES_REQUESTED, COMMENTED]) { nodes { id author { login } } } }";
+    reviews(last: 20, states: [CHANGES_REQUESTED, COMMENTED]) { nodes { id author { login } } } \
+    reviewDecision latestOpinionatedReviews(last: 20, writersOnly: true) { nodes { state } } \
+    setbacks: reviews(last: 1, states: [CHANGES_REQUESTED, DISMISSED]) { nodes { id } } }";
 
 impl Details {
     /// None while GitHub is still working it out, which it does after each change to the base.
@@ -272,7 +289,21 @@ impl Details {
         if let Some(id) = by_others.next().and_then(|r| r["id"].as_str()) {
             needs.push(Need::Review.item(url, id));
         }
+        if self.approved() {
+            // Another approval on top is no news, but one after a setback is.
+            let setback = self.setbacks["nodes"][0]["id"].as_str();
+            needs.push(Need::Approved.item(url, setback.unwrap_or_default()));
+        }
         Some(needs)
+    }
+
+    fn approved(&self) -> bool {
+        if let Some(decision) = &self.review_decision {
+            return decision == "APPROVED";
+        }
+        let latest = self.latest_opinionated_reviews["nodes"].as_array();
+        let is = |state: &str| latest.into_iter().flatten().any(|r| r["state"] == state);
+        is("APPROVED") && !is("CHANGES_REQUESTED")
     }
 }
 
