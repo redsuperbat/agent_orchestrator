@@ -47,6 +47,7 @@ const KEYS: &[(&str, &str)] = &[
     ("s", "settle: done with it; again to undo"),
     ("z", "snooze; again to wake"),
     ("y", "copy the thread's id, name, branch, folder…"),
+    ("Y", "clone the thread with its conversation"),
     ("v", "list snoozed and settled threads too"),
     ("/", "search titles, branches, projects and prompts"),
     ("d", "archive the thread, or an empty project"),

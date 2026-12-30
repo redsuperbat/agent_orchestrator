@@ -1023,6 +1023,7 @@ impl App {
                 }
             }
             KeyCode::Char('y') => self.copy()?,
+            KeyCode::Char('Y') => self.clone_thread()?,
             KeyCode::Char('v') => {
                 self.show_all = !self.show_all;
                 self.refresh()?;
@@ -1148,9 +1149,15 @@ impl App {
                 continue;
             };
             let watched = self.viewed && shown.as_ref() == Some(id);
+            // A clone has its original's pull request, and one agent is enough to take care of it.
+            let is_others = t.forked_from.is_some()
+                && self.threads.iter().any(|o| {
+                    o.id != t.id && o.lifecycle != Lifecycle::Archived && o.pr_url == t.pr_url
+                });
             if t.follow_up.is_none()
                 || t.is_busy()
                 || watched
+                || is_others
                 || t.auto_follow_ups >= AUTO_FOLLOW_UPS
             {
                 continue;
@@ -1181,6 +1188,24 @@ impl App {
         self.refresh()
     }
 
+    /// Start a copy of the selected thread, which goes on by itself from the same conversation. The
+    /// original isn't touched, so its agent can be busy.
+    fn clone_thread(&mut self) -> Result<()> {
+        let t = self.thread()?;
+        if t.conversation().is_none() {
+            bail!("nothing to clone yet: the thread has had no prompt");
+        }
+        check_folder(&t.cwd)?;
+        let id = self.db.clone_thread(&t)?;
+        let copy = self.db.thread(&id)?;
+        let copy = copy.ok_or_else(|| eyre!("the thread is gone"))?;
+        // A search could hide the new thread.
+        self.filter = None;
+        self.launch(&copy)?;
+        self.say(format!("Cloned \"{}\"", t.title));
+        self.screen.focus_agent()
+    }
+
     fn stop(&mut self, t: &Thread) -> Result<()> {
         if let Some(pane) = &t.pane_id {
             self.screen.kill(pane)?;
@@ -1209,7 +1234,7 @@ impl App {
 
     /// Have Claude name the thread after its conversation.
     fn name(&mut self, t: Thread) -> Result<()> {
-        if t.session_id.is_none() {
+        if t.conversation().is_none() {
             bail!("nothing to name it after yet: E types a name");
         }
         if !self.naming.insert(t.id.clone()) {

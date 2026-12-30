@@ -11,7 +11,7 @@ for arg in "$@"; do
     esac
     case $last in
     --session-id) session=$arg source=startup ;;
-    --resume) session=$arg source=resume ;;
+    --resume) session=$arg resumed=$arg source=resume ;;
     --permission-mode) mode=$arg ;;
     --append-system-prompt) export about="$arg" ;;
     --settings) hook=$(printf '%s' "$arg" | sed 's/.*"command":"\([^"]*\)".*/\1/') ;;
@@ -26,6 +26,8 @@ if [ -n "$print" ]; then
     cat name 2>/dev/null || { echo "no name today"; exit 1; }
     exit
 fi
+
+[ -z "$fork" ] || source=fork
 
 # event NAME [PROMPT] [MESSAGE] [EXTRA FIELDS]
 event() {
@@ -93,6 +95,7 @@ echo "fake $source"
 echo "mode $mode"
 echo "chrome ${chrome:-unset}"
 echo "session $session"
+[ -z "$fork" ] || echo "copy of $resumed"
 [ -n "$first" ] && turn "$first"
 while printf '> ' && read -r line; do
     case $line in

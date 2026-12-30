@@ -2422,6 +2422,42 @@ fn agents_follow_up_by_themselves_a_few_times_in_a_row() {
 }
 
 #[test]
+fn only_the_original_follows_up_on_a_pull_request_its_clone_has_too() {
+    let t = start_with_browser("");
+    github_says(&t, &pull_request("a0", "PENDING", "MERGEABLE", &[]));
+    t.thread("alpha");
+    t.session("repo", &session_id(&t), &[&pr_link(12), ""]);
+    t.wait("yellow", |_, _| color(&t, "#12") == Some(3));
+    t.keys(&["Y"]);
+    t.agent_says("fake fork");
+    t.wait("both with it", |left, _| left.matches("#12").count() == 2);
+    // Neither is watched.
+    t.thread("beta");
+
+    // Until now nothing was wrong, for the clone too.
+    reopen(&t);
+    t.wait("yellow", |_, _| color(&t, "#12") == Some(3));
+    std::thread::sleep(Duration::from_millis(500));
+    github_says(&t, &pull_request("a1", "FAILURE", "MERGEABLE", &[]));
+    reopen(&t);
+    t.sees("checks failed");
+    t.click("alpha (copy)");
+    t.agent_says("fake fork");
+    t.wait("only the clone's left to the user", |left, right| {
+        left.matches("checks failed").count() == 1 && !right.contains("did The checks")
+    });
+    t.keys(&["G"]);
+    t.wait("the original at it", |_, _| {
+        ["g", "j", "j"].iter().any(|k| {
+            t.keys(&[k]);
+            std::thread::sleep(Duration::from_millis(300));
+            let agent = t.run(&["capture-pane", "-p", "-t", "main:0.1"]);
+            agent.contains("fake resume") && agent.contains("did The checks")
+        })
+    });
+}
+
+#[test]
 fn only_web_pages_are_opened() {
     let t = start_with_browser("exit 1");
     t.thread("alpha");
@@ -2533,6 +2569,105 @@ fn a_busy_thread_does_not_move() {
     t.sees("the agent is busy");
     t.write("go", b"");
     t.agent_says("did wait");
+}
+
+// Cloning
+
+#[test]
+fn a_clone_goes_on_from_a_copy_of_the_conversation() {
+    let t = Tmux::start();
+    t.thread("alpha");
+    let original = session_id(&t);
+    t.keys(&["Y"]);
+    t.sees("● alpha (copy)");
+    t.agent_says("fake fork");
+    t.agent_says(&format!("copy of {original}"));
+    let copy = session_id(&t);
+    assert_ne!(copy, original);
+    assert_eq!(focus(&t), "1");
+
+    // Without a prompt of its own, Claude has saved no copy to resume.
+    t.keys(&["x"]);
+    t.sees("○ alpha (copy)");
+    t.agent_says("Press enter to resume the conversation");
+    t.agent_says("answer to alpha");
+    t.keys(&["r"]);
+    t.agent_says(&format!("copy of {original}"));
+    let copy = session_id(&t);
+
+    t.tell("beta");
+    t.agent_says("did beta");
+    t.sees("✓ alpha (copy)");
+    t.keys(&["x"]);
+    t.sees("○ alpha (copy)");
+    t.keys(&["r"]);
+    t.agent_says("fake resume");
+    t.agent_says(&format!("session {copy}"));
+
+    // The original is as it was, and only the clone has the new prompt.
+    t.keys(&["/"]);
+    t.type_text("beta");
+    t.wait("only the clone", |left, _| {
+        left.contains("alpha (copy)") && left.matches("alpha").count() == 1
+    });
+    t.keys(&["Escape"]);
+    t.wait("both", |left, _| left.matches("alpha").count() == 2);
+    t.keys(&["G"]);
+    t.agent_says("fake startup");
+    t.agent_says(&format!("session {original}"));
+}
+
+#[test]
+fn a_busy_thread_is_cloned_and_works_on() {
+    let t = Tmux::start();
+    t.begin("wait");
+    // It is listed as working while it starts, too.
+    t.wait("work", |_, _| t.ao("thread list").contains("working"));
+    t.keys(&["Y"]);
+    t.agent_says("fake fork");
+    t.wait("the original at work", |left, _| {
+        in_order(left, &["● wait (copy)", "Working"])
+    });
+    t.write("go", b"");
+    t.sees("✓ wait");
+}
+
+#[test]
+fn a_thread_without_a_prompt_cannot_be_cloned() {
+    let t = Tmux::start();
+    t.keys(&["n"]);
+    t.sees("New thread");
+    t.keys(&["Enter"]);
+    t.agent_says("fake startup");
+    t.keys(&["Y"]);
+    t.sees("nothing to clone yet");
+}
+
+#[test]
+fn a_worktree_stays_while_a_clone_works_in_it() {
+    let t = Tmux::start();
+    t.begin_in_worktree("alpha");
+    t.agent_says("did alpha");
+    t.sees("✓ alpha");
+    t.keys(&["Y"]);
+    t.agent_says("fake fork");
+    t.tell("write one");
+    t.agent_says("did write one");
+    t.sees("✓ alpha (copy)");
+    let worktree = t.path("repo__worktrees/alpha");
+    assert!(Path::new(&worktree).join("written.txt").exists());
+
+    let list = t.ao("thread list");
+    let line = list.lines().find(|l| l.ends_with(" alpha"));
+    let id = line.unwrap().split_whitespace().next().unwrap();
+    t.ao_says(&format!("thread archive {id}"), "Archived");
+    assert!(Path::new(&worktree).join("written.txt").exists());
+
+    // Deleting the clone leaves the original's branch and worktree alone.
+    t.ao_says("thread archive 'alpha (copy)'", "Archived");
+    t.ao_says("thread delete 'alpha (copy)'", "Deleted");
+    assert!(Path::new(&worktree).join("written.txt").exists());
+    assert!(t.git(&["branch"]).contains("alpha"));
 }
 
 // Worktrees

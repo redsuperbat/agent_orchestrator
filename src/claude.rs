@@ -66,12 +66,19 @@ fn quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', r"'\''"))
 }
 
-/// Arguments that start the thread's session, or continue it once it has had a prompt.
+/// Arguments that start the thread's session, or continue it once it has had a prompt. A clone
+/// starts with a copy of the session it was cloned from.
 pub fn args(t: &Thread, ao: &Path) -> Vec<String> {
-    let mut args: Vec<String> = match &t.session_id {
-        Some(id) => vec!["--resume".into(), id.clone()],
-        None => vec!["--session-id".into(), uuid::Uuid::new_v4().to_string()],
-    };
+    let mut args: Vec<String> = Vec::new();
+    if let Some(id) = t.conversation() {
+        args.extend(["--resume".into(), id.clone()]);
+    }
+    if t.session_id.is_none() {
+        if t.forked_from.is_some() {
+            args.push("--fork-session".into());
+        }
+        args.extend(["--session-id".into(), uuid::Uuid::new_v4().to_string()]);
+    }
     args.extend([
         "--permission-mode".into(),
         t.mode.as_str().into(),
@@ -169,8 +176,7 @@ pub fn trust(dir: &str) -> Result<()> {
 /// thread's mode, and a small model, as this runs often.
 pub fn name(t: &Thread, program: &str) -> Result<String> {
     let session = t
-        .session_id
-        .as_ref()
+        .conversation()
         .ok_or_else(|| eyre!("nothing to name it after yet"))?;
     if !Path::new(&t.cwd).is_dir() {
         bail!("{} no longer exists", t.cwd);

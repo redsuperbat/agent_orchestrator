@@ -36,6 +36,7 @@ Run `ao` inside tmux. Press `a` to add a project, then `n` to start a thread. Fo
 | `E` | Edit the name |
 | `m` | Move the thread to another folder: pick a worktree, project or repository, or type one |
 | `C` | Turn Claude in Chrome on or off for the thread |
+| `Y` | Clone the thread: a new one that goes on from a copy of its conversation |
 | `s` | Settle a finished thread; again to undo |
 | `z` | Snooze; again to wake. It also wakes when it needs you |
 | `v` | List snoozed and settled threads too |
@@ -135,6 +136,14 @@ Claude doesn't ask whether you trust this folder: ao made it, so it marks it as 
 `m` has a thread work in another folder, such as one of your own worktrees or another project. The conversation goes on there: an agent that runs is started again in the new folder, so it has to be done with its turn. The thread moves to the project the folder is in, and otherwise stays in its own. Claude asks whether you trust the folder when it doesn't know it yet.
 
 Only the thread moves, no files. A worktree that ao made for it stays where it is, with its branch, and is yours to remove from then on. An open terminal stays in the old folder too, until you leave its shell.
+
+### Cloning
+
+`Y` starts a new thread with a copy of the selected one's conversation and prompts, in the same permission mode. From there each goes its own way, and the original isn't touched: its agent can even be busy. The clone is called after the original, with `(copy)` behind it.
+
+Both work in the same folder, so they see each other's changes. A worktree stays the original's, and isn't removed while the clone works in it. `m` moves the clone to a folder of its own. Of a pull request that both have, only the original [follows up](#following-up) by itself.
+
+Claude saves the copy with the clone's first prompt. Stop the clone before that, and it starts again from what the original's conversation is by then.
 
 ### Archiving
 

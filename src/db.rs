@@ -124,6 +124,9 @@ pub struct Thread {
     pub chrome: bool,
     /// The last Claude session that got a prompt; only those can be resumed.
     pub session_id: Option<String>,
+    /// The session of the thread this one is a clone of. Claude copies it when the clone starts,
+    /// but saves the copy only once that gets a prompt.
+    pub forked_from: Option<String>,
     pub pane_id: Option<String>,
     pub cwd: String,
     /// The branch created for this thread's worktree.
@@ -171,6 +174,12 @@ impl Thread {
     /// Enough of the ID to tell threads apart. The commands take it.
     pub fn short_id(&self) -> &str {
         &self.id[..8]
+    }
+
+    /// The session that holds its conversation: for a clone without a prompt of its own, still the
+    /// one it was cloned from.
+    pub fn conversation(&self) -> Option<&String> {
+        self.session_id.as_ref().or(self.forked_from.as_ref())
     }
 
     /// The agent is doing something, or about to.
@@ -329,6 +338,8 @@ WHEN NEW.lifecycle != 'archived'
 BEGIN UPDATE projects SET archived = 0 WHERE id = NEW.project_id AND archived; END;
 ";
 
+const FORKED_FROM: &str = "ALTER TABLE threads ADD COLUMN forked_from TEXT;";
+
 /// One entry per schema version; append, never edit.
 const MIGRATIONS: &[&str] = &[
     SCHEMA,
@@ -338,13 +349,14 @@ const MIGRATIONS: &[&str] = &[
     FOLLOW_UPS,
     DRAFT,
     PROJECT_ARCHIVED,
+    FORKED_FROM,
 ];
 
 /// Follow-ups that are done with and kept, per thread and source. Older ones are of commits long
 /// gone, and the like.
 const DONE_KEPT: i64 = 50;
 
-const THREAD_COLUMNS: &str = "id, project_id, title, title_custom, mode, chrome, session_id, pane_id, cwd, \
+const THREAD_COLUMNS: &str = "id, project_id, title, title_custom, mode, chrome, session_id, forked_from, pane_id, cwd, \
     branch, base_ref, pr_url, auto_follow_ups, owns_worktree, needs_setup, initial_prompt, status, status_at, \
     unread, lifecycle, snooze_until, updated_at, \
     (SELECT group_concat(f.label, ', ' ORDER BY f.id) FROM follow_ups f \
@@ -359,6 +371,7 @@ fn thread(row: &Row) -> rusqlite::Result<Thread> {
         mode: row.get("mode")?,
         chrome: row.get("chrome")?,
         session_id: row.get("session_id")?,
+        forked_from: row.get("forked_from")?,
         pane_id: row.get("pane_id")?,
         cwd: row.get("cwd")?,
         branch: row.get("branch")?,
@@ -586,6 +599,34 @@ impl Db {
                 ],
             )?;
         }
+        tx.commit()?;
+        Ok(id)
+    }
+
+    /// Add a stopped copy of a thread, with its prompts and answers so far, that continues a copy
+    /// of its conversation. It works in the same folder, but a worktree there stays the
+    /// original's.
+    pub fn clone_thread(&self, t: &Thread) -> Result<String> {
+        let id = uuid::Uuid::new_v4().to_string();
+        let now = now();
+        let tx = self.0.unchecked_transaction()?;
+        tx.execute(
+            "INSERT INTO threads (id, project_id, title, title_custom, mode, chrome, forked_from, \
+             cwd, branch, pr_url, status, status_at, created_at, updated_at, named_at) \
+             SELECT ?1, project_id, title || ' (copy)', title_custom, mode, chrome, \
+             coalesce(session_id, forked_from), cwd, branch, pr_url, 'stopped', ?2, ?2, ?2, ?2 \
+             FROM threads WHERE id = ?3",
+            params![id, now, t.id],
+        )?;
+        // A turn that still runs goes on in the original only.
+        tx.execute(
+            "INSERT INTO turns (thread_id, prompt, last_message, start_tree, end_tree, outcome, \
+             started_at, ended_at) \
+             SELECT ?1, prompt, last_message, start_tree, end_tree, \
+             iif(ended_at IS NULL, 'interrupted', outcome), started_at, coalesce(ended_at, ?2) \
+             FROM turns WHERE thread_id = ?3 ORDER BY id",
+            params![id, now, t.id],
+        )?;
         tx.commit()?;
         Ok(id)
     }
