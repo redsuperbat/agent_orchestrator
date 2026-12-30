@@ -9,7 +9,7 @@ use crate::{
     pr, relocate, repos,
     session::{self, Session},
     slash,
-    tmux::Screen,
+    tmux::{self, Screen},
     ui,
     vim::{self, Vim},
 };
@@ -442,6 +442,8 @@ pub struct App {
     viewed: bool,
     /// Threads that needed the user at the last look, to ring once for each.
     needing: HashSet<String>,
+    /// Threads whose agent gets its follow-ups as soon as it can take a prompt.
+    held: HashSet<String>,
     quit: bool,
 }
 
@@ -475,6 +477,7 @@ impl App {
             jobs: mpsc::channel(),
             viewed: true,
             needing: HashSet::new(),
+            held: HashSet::new(),
             quit: false,
         };
         app.poll()?;
@@ -636,6 +639,10 @@ impl App {
             std::io::stdout().flush()?;
         }
         self.needing = needing;
+        if !self.held.is_empty() {
+            let held: Vec<String> = self.held.iter().cloned().collect();
+            self.auto_follow_up(&held)?;
+        }
         self.find_prs();
         self.ask_prs();
         self.name_next()
@@ -1114,18 +1121,34 @@ impl App {
         Ok(())
     }
 
-    /// Have the agent take care of the thread's pending follow-ups: restart it with a prompt that
-    /// says what to do. `auto` says that ao does this by itself.
+    /// Have the agent take care of the thread's pending follow-ups: send it a prompt that says what
+    /// to do. A busy one gets it typed in, and any other is restarted with it. `auto` says that ao
+    /// does this by itself.
     fn follow_up(&mut self, t: &Thread, auto: bool) -> Result<()> {
         let tasks = self.db.follow_up_tasks(&t.id)?;
         if tasks.is_empty() {
             bail!("nothing to follow up on");
         }
-        if t.is_busy() {
-            bail!("the agent is busy: let it finish, or stop it with x");
+        let prompt = follow_up::prompt(&tasks);
+        match (t.status, &t.pane_id) {
+            (Status::Waiting, _) => bail!("the agent waits for your answer first"),
+            (Status::Starting, _) => bail!("the agent is still starting"),
+            // Restarting it would end its work.
+            (Status::Working | Status::Background, Some(pane)) => {
+                // Its hook can report the prompt before we are back.
+                self.db.expect_prompt(&t.id, Some(&prompt))?;
+                if let Err(e) = tmux::send(pane, &prompt) {
+                    self.db.expect_prompt(&t.id, None)?;
+                    return Err(e);
+                }
+                self.db.followed_up(&t.id, auto)?;
+                self.say("Told the agent to follow up");
+                return Ok(());
+            }
+            _ => {}
         }
-        self.db
-            .followed_up(&t.id, &follow_up::prompt(&tasks), auto)?;
+        self.db.expect_prompt(&t.id, Some(&prompt))?;
+        self.db.followed_up(&t.id, auto)?;
         // The prompt goes in when the agent starts, so nothing the user typed gets mixed in.
         self.stop(t)?;
         let t = self
@@ -1138,13 +1161,15 @@ impl App {
     }
 
     /// Follow up by itself on these threads, which have news, unless the user may be typing in the
-    /// agent, or it ran out of tries.
+    /// agent, or it ran out of tries. One that can't take a prompt yet gets it later.
     fn auto_follow_up(&mut self, ids: &[String]) -> Result<()> {
         if !self.cfg.auto_follow_up {
+            self.held.clear();
             return Ok(());
         }
         let shown = self.selected_thread().map(|t| t.id.clone());
         for id in ids {
+            let held = self.held.remove(id);
             let Some(t) = self.db.thread(id)? else {
                 continue;
             };
@@ -1154,12 +1179,15 @@ impl App {
                 && self.threads.iter().any(|o| {
                     o.id != t.id && o.lifecycle != Lifecycle::Archived && o.pr_url == t.pr_url
                 });
-            if t.follow_up.is_none()
-                || t.is_busy()
-                || watched
-                || is_others
-                || t.auto_follow_ups >= AUTO_FOLLOW_UPS
-            {
+            if t.follow_up.is_none() || is_others || t.auto_follow_ups >= AUTO_FOLLOW_UPS {
+                continue;
+            }
+            // The user can be there to give the answer that the agent waits for.
+            if matches!(t.status, Status::Waiting | Status::Starting) || watched && held {
+                self.held.insert(id.clone());
+                continue;
+            }
+            if watched {
                 continue;
             }
             if let Err(e) = self.follow_up(&t, true) {

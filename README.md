@@ -120,9 +120,9 @@ ao watches for work that turns up outside a thread's conversation, and has the t
 - **review**: someone else reviewed it with comments or requested changes. Your own reviews, and those your agents write in your name, don't count.
 - **approved**: it has the approvals it needs, or any where none are required. The agent is only told so.
 
-ao restarts the agent with a prompt that says what to do, such as to fix the cause and push the fix, and the thread works on it, also when it was snoozed or settled. The prompt goes in as the agent starts, so it can't mix with something you had typed.
+ao gives the agent a prompt that says what to do, such as to fix the cause and push the fix, and the thread works on it, also when it was snoozed or settled. An agent that is done is restarted with it. One that is working, or waits for something in the background, keeps going: ao types the prompt into it, and Claude queues it. What you had typed there comes back after that. While the agent waits for your answer, ao holds the prompt until you gave it.
 
-ao leaves it to you instead when the agent is busy, when you are looking at that thread, or after 3 follow-ups in a row that it started by itself, as each fix can fail again. Then the thread comes back to the top of the list and says what in place of its project, such as `conflicts, checks failed`. Press `f` to send the prompt. Pressing `f`, or a prompt of your own in the thread, lets ao start the next 3. With `auto_follow_up = false`, ao always leaves it to you.
+ao leaves it to you instead when you are looking at that thread, or after 3 follow-ups in a row that it started by itself, as each fix can fail again. Then the thread comes back to the top of the list and says what in place of its project, such as `conflicts, checks failed`. Press `f` to send the prompt. Pressing `f`, or a prompt of your own in the thread, lets ao start the next 3. With `auto_follow_up = false`, ao always leaves it to you.
 
 Each thing is followed up once: the same failure on the same commit, or the same review, doesn't come back. An approval does only after someone requested changes or a review was dismissed. Whatever was there when ao first looked doesn't either. A prompt of your own in the thread, or settling it, ends a follow-up, as does the problem going away.
 

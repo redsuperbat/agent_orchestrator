@@ -793,13 +793,21 @@ impl Db {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    /// The agent is to start with this prompt about the pending follow-ups, which are done with.
-    /// `auto` says that ao asked by itself, not the user.
-    pub fn followed_up(&self, id: &str, prompt: &str, auto: bool) -> Result<()> {
+    /// The agent is to get this prompt from ao: it starts with it, unless it reports it before.
+    pub fn expect_prompt(&self, id: &str, prompt: Option<&str>) -> Result<()> {
         self.0.execute(
-            "UPDATE threads SET initial_prompt = ?1, \
-             auto_follow_ups = iif(?2, auto_follow_ups + 1, 0) WHERE id = ?3",
-            params![prompt, auto, id],
+            "UPDATE threads SET initial_prompt = ? WHERE id = ?",
+            params![prompt, id],
+        )?;
+        Ok(())
+    }
+
+    /// The agent was asked to take care of the pending follow-ups. `auto` says that ao asked by
+    /// itself, not the user.
+    pub fn followed_up(&self, id: &str, auto: bool) -> Result<()> {
+        self.0.execute(
+            "UPDATE threads SET auto_follow_ups = iif(?, auto_follow_ups + 1, 0) WHERE id = ?",
+            params![auto, id],
         )?;
         self.done_following_up(id)
     }
@@ -940,7 +948,8 @@ impl Db {
     // Turns
 
     /// A prompt was sent: the session can be resumed from now on. One from the user ends the
-    /// pending follow-ups: they took over. Only the one ao started the agent with may be its own.
+    /// pending follow-ups: they took over. Only the one ao gave the agent may be its own, and can
+    /// still be queued when a background task starts a turn.
     pub fn start_turn(
         &self,
         t: &Thread,
@@ -954,7 +963,8 @@ impl Db {
             .flatten()
             .filter(|_| self.turn_count(&t.id).is_ok_and(|n| n == 0));
         self.0.execute(
-            "UPDATE threads SET session_id = ?1, initial_prompt = NULL, status = 'working', \
+            "UPDATE threads SET session_id = ?1, \
+             initial_prompt = iif(?5, NULL, initial_prompt), status = 'working', \
              status_at = ?2, updated_at = iif(?5, ?2, updated_at), unread = 0, \
              auto_follow_ups = iif(?5 AND initial_prompt IS NOT ?6, 0, auto_follow_ups), \
              title = coalesce(?3, title) WHERE id = ?4",

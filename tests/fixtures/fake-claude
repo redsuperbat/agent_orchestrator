@@ -90,6 +90,9 @@ turn() {
     event PostToolUse "" "" '"agent_id":"helper",'
 }
 
+# Claude takes Ctrl+S as a key, to put away what is typed.
+[ ! -t 0 ] || stty -ixon
+
 event SessionStart
 echo "fake $source"
 echo "mode $mode"
@@ -98,6 +101,7 @@ echo "session $session"
 [ -z "$fork" ] || echo "copy of $resumed"
 [ -n "$first" ] && turn "$first"
 while printf '> ' && read -r line; do
+    line=$(printf '%s' "$line" | tr -d '\023')
     case $line in
     "") ;;
     /exit) exit 0 ;;

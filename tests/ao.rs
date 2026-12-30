@@ -2452,6 +2452,61 @@ fn the_agent_is_told_once_when_its_pull_request_is_approved() {
     t.sees("approved");
 }
 
+/// A thread that is busy with this prompt, with another one selected and its pull request fine.
+fn busy_with_pull_request(prompt: &str, sign: &str) -> Tmux {
+    let t = start_with_browser("");
+    github_says(&t, &pull_request("a0", "PENDING", "MERGEABLE", &[]));
+    t.begin(prompt);
+    t.sees(&format!("{sign} {prompt}"));
+    t.session("repo", &session_id(&t), &[&pr_link(12), ""]);
+    t.wait("yellow", |_, _| color(&t, "#12") == Some(3));
+    t.thread("beta");
+    // Until now nothing was wrong.
+    reopen(&t);
+    t.wait("yellow", |_, _| color(&t, "#12") == Some(3));
+    std::thread::sleep(Duration::from_millis(500));
+    github_says(&t, &pull_request("a1", "FAILURE", "MERGEABLE", &[]));
+    reopen(&t);
+    t.wait("red", |_, _| color(&t, "#12") == Some(1));
+    t
+}
+
+const ASKED_TO_FIX: &str = "did The checks of pull request https://github.com/o/r/pull/12 failed";
+
+#[test]
+fn an_agent_waiting_for_background_work_is_told_without_a_restart() {
+    let t = busy_with_pull_request("monitor alpha", "◷");
+    t.misses("checks failed");
+    t.click("monitor alpha");
+    t.agent_says("The checks of pull request");
+    t.write("tick", b"");
+    t.write("go", b"");
+    t.agent_says(ASKED_TO_FIX);
+    // It heard the end of its work too, so it is still the same one.
+    t.agent_says("heard Build ended");
+    t.agent_says("fake startup");
+}
+
+#[test]
+fn an_agent_waiting_for_an_answer_is_told_after_it() {
+    let t = busy_with_pull_request("ask alpha", "!");
+    std::thread::sleep(Duration::from_millis(1500));
+    t.click("ask alpha");
+    t.agent_says("allow?");
+    let agent = t.run(&["capture-pane", "-p", "-t", "main:0.1"]);
+    assert!(!agent.contains("The checks"), "{agent}");
+    t.keys(&["f"]);
+    t.sees("waits for your answer");
+    t.tell("yes");
+    t.agent_says("did ask alpha");
+    // Not while the user is there.
+    t.sees("checks failed");
+    t.click("beta");
+    t.misses("checks failed");
+    t.click("ask alpha");
+    t.agent_says(ASKED_TO_FIX);
+}
+
 #[test]
 fn agents_follow_up_by_themselves_a_few_times_in_a_row() {
     let t = start_with_browser("");

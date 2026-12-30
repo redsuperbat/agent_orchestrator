@@ -9,8 +9,9 @@ use color_eyre::{
 };
 use std::{
     collections::HashMap,
+    io::Write,
     process::{Command, Stdio},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 const SESSION: &str = "ao-agents";
@@ -492,6 +493,45 @@ pub fn agents() -> Result<Vec<String>> {
     let mut panes = panes()?;
     panes.retain(|p| p.thread.is_some() && !p.dead);
     Ok(panes.into_iter().map(|p| p.id).collect())
+}
+
+/// Send a prompt to an agent that is at work, which queues it. Fails when it doesn't show up in the
+/// agent's input, such as when a dialog is open: Enter would answer that.
+pub fn send(pane: &str, prompt: &str) -> Result<()> {
+    // The end, as a long prompt can scroll. Without spaces, as it wraps.
+    let squeeze = |s: &str| s.split_whitespace().collect::<String>();
+    let text = squeeze(prompt);
+    let end = text.char_indices().rev().nth(39).map_or(0, |(i, _)| i);
+    // An earlier prompt can look the same.
+    let shown = || -> Result<usize> {
+        let screen = tmux(&["capture-pane", "-p", "-t", pane])?;
+        Ok(squeeze(&screen).matches(&text[end..]).count())
+    };
+    // Keys don't reach the agent while the user is scrolled back.
+    tmux(&["copy-mode", "-q", "-t", pane])?;
+    let before = shown()?;
+    // Claude puts away what the user had typed, and brings it back after the next prompt.
+    tmux(&["send-keys", "-t", pane, "C-s"])?;
+    let buffer = format!("ao-{}", std::process::id());
+    let mut load = Command::new("tmux")
+        .args(["load-buffer", "-b", &buffer, "-"])
+        .stdin(Stdio::piped())
+        .spawn()?;
+    if let Some(mut stdin) = load.stdin.take() {
+        stdin.write_all(prompt.as_bytes())?;
+    }
+    if !load.wait()?.success() {
+        bail!("tmux: could not take the prompt");
+    }
+    tmux(&["paste-buffer", "-p", "-d", "-b", &buffer, "-t", pane])?;
+    let start = Instant::now();
+    while shown()? <= before {
+        if start.elapsed() > Duration::from_secs(1) {
+            bail!("the agent doesn't take a prompt now");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    tmux(&["send-keys", "-t", pane, "Enter"]).map(drop)
 }
 
 /// End an agent from outside the sidebar, which repairs its own layout.
