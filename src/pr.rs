@@ -147,6 +147,7 @@ pub const SOURCE: &str = "pr";
 enum Need {
     Conflicts,
     Checks,
+    Passed,
     Review,
     Approved,
 }
@@ -173,6 +174,11 @@ impl Need {
                      `gh pr checks {url}` and the logs of the failed runs, fix the cause, and \
                      push the fix."
                 ),
+            ),
+            Self::Passed => (
+                "passed",
+                "checks passed",
+                format!("All checks of pull request {url} passed."),
             ),
             Self::Review => (
                 "review",
@@ -272,13 +278,13 @@ impl Details {
         if self.mergeable == "CONFLICTING" {
             needs.push(Need::Conflicts.item(url, oid));
         }
-        let failed = matches!(
-            commit["statusCheckRollup"]["state"].as_str(),
-            Some("FAILURE" | "ERROR")
-        );
         // Checks that a newer run replaced can still count as failed.
-        if failed && !matches!(self.merge_state_status.as_str(), "CLEAN" | "HAS_HOOKS") {
-            needs.push(Need::Checks.item(url, oid));
+        let clean = matches!(self.merge_state_status.as_str(), "CLEAN" | "HAS_HOOKS");
+        match commit["statusCheckRollup"]["state"].as_str() {
+            Some("FAILURE" | "ERROR") if !clean => needs.push(Need::Checks.item(url, oid)),
+            Some("SUCCESS" | "FAILURE" | "ERROR") => needs.push(Need::Passed.item(url, oid)),
+            // Still running, or there are none.
+            _ => {}
         }
         let author = self.author["login"].as_str();
         let reviews = self.reviews["nodes"].as_array().into_iter().flatten();

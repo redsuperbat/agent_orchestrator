@@ -2452,6 +2452,49 @@ fn the_agent_is_told_once_when_its_pull_request_is_approved() {
     t.sees("approved");
 }
 
+#[test]
+fn the_agent_is_told_once_per_commit_when_all_checks_passed() {
+    let t = start_with_browser("");
+    let (yellow, blue) = (3, 4);
+    let says = |commit: &str, checks: &str| {
+        github_says(&t, &pull_request(commit, checks, "MERGEABLE", &[]));
+    };
+    says("a0", "PENDING");
+    t.thread("alpha");
+    t.session("repo", &session_id(&t), &[&pr_link(12), ""]);
+    t.wait("yellow", |_, _| color(&t, "#12") == Some(yellow));
+    t.thread("beta");
+    reopen(&t);
+    t.wait("yellow", |_, _| color(&t, "#12") == Some(yellow));
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(!sidebar(&t).contains("checks passed"));
+
+    says("a0", "SUCCESS");
+    // Times are in seconds: alpha comes back after beta's turn ended.
+    std::thread::sleep(Duration::from_millis(1100));
+    reopen(&t);
+    t.wait("alpha back on top", |left, _| {
+        in_order(left, &["alpha", "beta"])
+    });
+    t.click("alpha");
+    t.agent_says("did All checks of pull request https://github.com/o/r/pull/12 passed.");
+
+    // From here on it is left to the user, which shows what counts as news.
+    t.keys(&["q"]);
+    t.wait("sidebar gone", |_, _| t.panes() == 1);
+    manual_follow_up(&t);
+    // The same commit is none.
+    t.open();
+    t.wait("blue", |_, _| color(&t, "#12") == Some(blue));
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(!sidebar(&t).contains("checks passed"));
+
+    // The next one is.
+    says("a1", "SUCCESS");
+    reopen(&t);
+    t.sees("checks passed");
+}
+
 /// A thread that is busy with this prompt, with another one selected and its pull request fine.
 fn busy_with_pull_request(prompt: &str, sign: &str) -> Tmux {
     let t = start_with_browser("");
