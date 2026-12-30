@@ -1,6 +1,7 @@
 mod app;
 mod archive;
 mod card;
+mod chrome;
 mod claude;
 mod clipboard;
 mod config;
@@ -69,6 +70,7 @@ enum ThreadCommand {
     List(list::Args),
     Resume(resume::Args),
     Move(relocate::Args),
+    Chrome(chrome::Args),
     Archive(archive::Args),
     Restore(resume::RestoreArgs),
     Delete(delete::Args),
@@ -109,6 +111,10 @@ fn main() -> Result<()> {
         Some(Command::Thread(ThreadCommand::Move(args))) => {
             plain_errors()?;
             relocate::run(&args)
+        }
+        Some(Command::Thread(ThreadCommand::Chrome(args))) => {
+            plain_errors()?;
+            chrome::run(&args)
         }
         Some(Command::Thread(ThreadCommand::Restore(args))) => {
             plain_errors()?;

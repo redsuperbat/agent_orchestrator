@@ -1011,6 +1011,7 @@ impl App {
                 self.open(Modal::Rename(input(&title)))?;
             }
             KeyCode::Char('m') => self.move_thread()?,
+            KeyCode::Char('C') => self.toggle_chrome()?,
             KeyCode::Char('s') => self.settle()?,
             KeyCode::Char('z') => {
                 let t = self.thread()?;
@@ -1442,6 +1443,32 @@ impl App {
         let folders = Folders::new(others(likely));
         self.open(Modal::Move(Box::new(Move { thread, folders })))?;
         self.find_repos(others);
+        Ok(())
+    }
+
+    /// Turn Claude in Chrome on or off for the selected thread. A running agent only takes it at
+    /// startup, so it is started again.
+    fn toggle_chrome(&mut self) -> Result<()> {
+        let id = self.thread()?.id;
+        let t = self.db.thread(&id)?;
+        let t = t.ok_or_else(|| eyre!("the thread is gone"))?;
+        let runs = t.pane_id.is_some();
+        relocate::check_restart(&t, runs)?;
+        if runs {
+            self.stop(&t)?;
+        }
+        self.db.set_chrome(&t.id, !t.chrome)?;
+        self.selected = Some(Sel::Thread(t.id));
+        self.refresh()?;
+        if runs {
+            let t = self.thread()?;
+            self.launch(&t)?;
+        }
+        self.say(if t.chrome {
+            "Chrome: as in Claude's settings"
+        } else {
+            "Chrome: on"
+        });
         Ok(())
     }
 

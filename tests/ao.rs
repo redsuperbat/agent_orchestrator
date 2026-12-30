@@ -795,6 +795,42 @@ fn a_thread_can_use_chrome() {
 }
 
 #[test]
+fn a_running_thread_gets_chrome_and_loses_it_again() {
+    let t = Tmux::start();
+    t.thread("alpha");
+    t.agent_says("chrome unset");
+    let session = session_id(&t);
+    t.keys(&["C"]);
+    t.sees("Chrome: on");
+    t.agent_says("fake resume");
+    t.agent_says("chrome on");
+    t.agent_says(&format!("session {session}"));
+
+    t.ao_says("thread chrome alpha", "can use Chrome already");
+    t.ao_says("thread chrome alpha --off", "Claude's own settings");
+    t.agent_says("chrome unset");
+    t.sees("● alpha");
+
+    // A stopped one stays stopped, and has it once it is resumed.
+    t.keys(&["x"]);
+    t.sees("○ alpha");
+    t.ao_says("thread chrome alpha", "can use Chrome");
+    t.sees("○ alpha");
+    t.keys(&["r"]);
+    t.agent_says("chrome on");
+    t.sees("● alpha");
+
+    // Starting again would end the turn.
+    t.tell("wait");
+    t.wait("work", |left, _| in_order(left, &["Working", "alpha"]));
+    t.ao_says("thread chrome alpha --off", "is busy");
+    t.keys(&["C"]);
+    t.sees("the agent is busy");
+    t.write("go", b"");
+    t.agent_says("did wait");
+}
+
+#[test]
 fn the_prompt_completes_skills_and_commands() {
     let t = Tmux::start();
     let file = |path: &str, text: &str| {

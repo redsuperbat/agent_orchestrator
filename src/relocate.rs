@@ -65,14 +65,20 @@ pub fn folder(typed: &str) -> Result<String> {
     Ok(path.to_string_lossy().into_owned())
 }
 
-/// Why this thread can't move to this folder now, checked before its agent is stopped.
-pub fn check(t: &Thread, runs: bool, dir: &str) -> Result<()> {
+/// Why this thread's agent can't be started again now, to run in another way.
+pub fn check_restart(t: &Thread, runs: bool) -> Result<()> {
     if t.lifecycle == Lifecycle::Archived {
         bail!("\"{}\" is archived: restore it first", t.title);
     }
     if runs && t.is_busy() {
         bail!("the agent is busy: let it finish, or stop it with x in the sidebar");
     }
+    Ok(())
+}
+
+/// Why this thread can't move to this folder now, checked before its agent is stopped.
+pub fn check(t: &Thread, runs: bool, dir: &str) -> Result<()> {
+    check_restart(t, runs)?;
     if t.cwd == dir {
         bail!("it works in {dir} already");
     }

@@ -789,6 +789,15 @@ impl Db {
         Ok(())
     }
 
+    /// Whether the agent gets Claude in Chrome when it starts from now on.
+    pub fn set_chrome(&self, id: &str, on: bool) -> Result<()> {
+        self.0.execute(
+            "UPDATE threads SET chrome = ? WHERE id = ?",
+            params![on, id],
+        )?;
+        Ok(())
+    }
+
     pub fn setup_done(&self, id: &str) -> Result<()> {
         self.0.execute(
             "UPDATE threads SET needs_setup = 0, status_at = ? WHERE id = ?",

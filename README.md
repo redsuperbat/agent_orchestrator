@@ -35,6 +35,7 @@ Run `ao` inside tmux. Press `a` to add a project, then `n` to start a thread. Fo
 | `R` | Have Claude name the thread after what it is working on |
 | `E` | Edit the name |
 | `m` | Move the thread to another folder: pick a worktree, project or repository, or type one |
+| `C` | Turn Claude in Chrome on or off for the thread |
 | `s` | Settle a finished thread; again to undo |
 | `z` | Snooze; again to wake. It also wakes when it needs you |
 | `v` | List snoozed and settled threads too |
@@ -164,6 +165,7 @@ ao thread list                                          # the open ones: ID, sta
 ao thread list --all                                    # snoozed, settled and archived ones too
 ao thread resume "Fix the flaky login test"             # a stopped one, by name or ID
 ao thread move "Fix the flaky login test" ~/other       # have it work in another folder
+ao thread chrome "Fix the flaky login test"             # turn on Claude in Chrome, or --off
 ao thread archive "Fix the flaky login test"            # stop it and archive it
 ao thread archive                                       # the thread you are in
 ao thread restore "Fix the flaky login test"            # bring back an archived one
@@ -172,7 +174,7 @@ ao thread delete "Fix the flaky login test"             # an archived one, for g
 
 Ask an agent for a new thread and it runs `ao thread create`; every agent is told about these commands, and its own thread's ID, when its session starts. The new thread works in the background, and the one you are looking at stays selected. It starts in the project of the thread that ran it, or else of the folder you are in, and in that thread's permission mode, or else the configured one. The new agent sees only its prompt, not the conversation it came from.
 
-A thread started with Claude in Chrome keeps it when it is resumed. Without `--chrome`, Claude's own settings decide, also for threads started by one that has it.
+A thread with Claude in Chrome keeps it when it is resumed. `C` or `ao thread chrome` turns it on for a thread you already have: an agent that runs is started again and the conversation goes on, so it has to be done with its turn. Without it, Claude's own settings decide, also for threads started by one that has it.
 
 Archiving from a shell doesn't ask first. When a worktree can't be saved, it says why and leaves the thread as it was. A restored thread starts in the background and is listed again, with its worktree back as described in [Archiving](#archiving). Deleting a thread takes its worktree and branch with it, or its scratch folder. If that would lose work that exists nowhere else, it says what and deletes nothing, unless you add `--force`.
 

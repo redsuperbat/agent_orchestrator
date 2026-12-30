@@ -43,6 +43,7 @@ const KEYS: &[(&str, &str)] = &[
     ("R", "name it after what it is working on"),
     ("E", "edit the name"),
     ("m", "move the thread to another folder"),
+    ("C", "turn Claude in Chrome on or off"),
     ("s", "settle: done with it; again to undo"),
     ("z", "snooze; again to wake"),
     ("y", "copy the thread's id, name, branch, folder…"),
