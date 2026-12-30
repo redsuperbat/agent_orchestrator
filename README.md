@@ -46,8 +46,15 @@ To get back from the agent to the sidebar, use your tmux keys for moving between
 | `◷`       | The turn is over, but something in the background will start another |
 | `⊘` / `✕` | Interrupted / failed                                                 |
 | `●` / `○` | Ready for a prompt / stopped                                         |
+| `◇`       | Scheduled to start later                                             |
 
 A thread's pull request is listed as `#12`: green is ready to merge, yellow has checks running, red failed or has conflicts, blue can't be merged yet, white is a draft, magenta is merged, and gray is closed (struck through) or not known. This needs `gh`, logged in.
+
+## Starting later
+
+Fill in Start for a new thread, or use `ao thread create --at`, to have its agent start at a time: `18:00`, `tomorrow 9:00`, `2026-12-31 09:00`, or `2h` from now. ISO 8601 works too, such as `2026-12-31T09:00:00+01:00`. `enter` starts it early and `d` calls it off. A new worktree is made when the agent starts, not before.
+
+**The sidebar starts it, so ao has to be open then.** Otherwise it starts as soon as you open ao again.
 
 ## Following up
 
@@ -68,6 +75,7 @@ For your own shell, inside the same tmux server, and for agents, which are told 
 ```sh
 ao thread create "Fix the flaky login test"         # start one in the background
 ao thread create --worktree "Try the other parser"  # in a new worktree
+ao thread create --at "tomorrow 9:00" "Update the dependencies"  # start it later
 ao thread list
 ao thread archive "Fix the flaky login test"        # by name or ID; without one, the thread you are in
 ao thread restore "Fix the flaky login test"

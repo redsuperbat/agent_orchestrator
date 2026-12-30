@@ -143,6 +143,8 @@ pub struct Thread {
     /// The worktree still has to be created and set up.
     pub needs_setup: bool,
     pub initial_prompt: Option<String>,
+    /// When ao is to start its agent for the first time. None once that was started.
+    pub start_at: Option<i64>,
     pub status: Status,
     pub status_at: i64,
     pub unread: bool,
@@ -159,6 +161,8 @@ pub enum Group {
     Blocked,
     YourTurn,
     Working,
+    /// Its agent starts later.
+    Scheduled,
     Snoozed,
     Settled,
     Archived,
@@ -206,6 +210,7 @@ impl Thread {
             _ if self.lifecycle == Lifecycle::Archived => Group::Archived,
             _ if self.lifecycle == Lifecycle::Settled => Group::Settled,
             _ if self.lifecycle == Lifecycle::Snoozed => Group::Snoozed,
+            _ if self.start_at.is_some() => Group::Scheduled,
             Status::Waiting => Group::Blocked,
             Status::Starting if self.needs_you(now) => Group::Blocked,
             Status::Working | Status::Background => Group::Working,
@@ -215,13 +220,16 @@ impl Thread {
         }
     }
 
-    /// Order in the list: the latest first in each group, and the next to wake among the snoozed.
+    /// Order in the list: the latest first in each group, and the next to start or wake among the
+    /// scheduled and snoozed.
     pub fn order(&self, now: i64) -> (Group, i64) {
         let group = self.group(now);
-        let at = match (group, self.snooze_until) {
-            (Group::Snoozed, Some(until)) => until,
-            _ => -self.updated_at,
+        let next = match group {
+            Group::Scheduled => self.start_at,
+            Group::Snoozed => self.snooze_until,
+            _ => None,
         };
+        let at = next.unwrap_or(-self.updated_at);
         (group, at)
     }
 }
@@ -243,6 +251,7 @@ pub struct NewThread<'a> {
     pub base_ref: Option<&'a str>,
     pub owns_worktree: bool,
     pub prompt: Option<&'a str>,
+    pub start_at: Option<i64>,
 }
 
 const SCHEMA: &str = "
@@ -340,6 +349,8 @@ BEGIN UPDATE projects SET archived = 0 WHERE id = NEW.project_id AND archived; E
 
 const FORKED_FROM: &str = "ALTER TABLE threads ADD COLUMN forked_from TEXT;";
 
+const START_AT: &str = "ALTER TABLE threads ADD COLUMN start_at INTEGER;";
+
 /// One entry per schema version; append, never edit.
 const MIGRATIONS: &[&str] = &[
     SCHEMA,
@@ -350,6 +361,7 @@ const MIGRATIONS: &[&str] = &[
     DRAFT,
     PROJECT_ARCHIVED,
     FORKED_FROM,
+    START_AT,
 ];
 
 /// Follow-ups that are done with and kept, per thread and source. Older ones are of commits long
@@ -357,7 +369,7 @@ const MIGRATIONS: &[&str] = &[
 const DONE_KEPT: i64 = 50;
 
 const THREAD_COLUMNS: &str = "id, project_id, title, title_custom, mode, chrome, session_id, forked_from, pane_id, cwd, \
-    branch, base_ref, pr_url, auto_follow_ups, owns_worktree, needs_setup, initial_prompt, status, status_at, \
+    branch, base_ref, pr_url, auto_follow_ups, owns_worktree, needs_setup, initial_prompt, start_at, status, status_at, \
     unread, lifecycle, snooze_until, updated_at, \
     (SELECT group_concat(f.label, ', ' ORDER BY f.id) FROM follow_ups f \
      WHERE f.thread_id = threads.id AND f.pending) AS follow_up";
@@ -382,6 +394,7 @@ fn thread(row: &Row) -> rusqlite::Result<Thread> {
         owns_worktree: row.get("owns_worktree")?,
         needs_setup: row.get("needs_setup")?,
         initial_prompt: row.get("initial_prompt")?,
+        start_at: row.get("start_at")?,
         status: row.get("status")?,
         status_at: row.get("status_at")?,
         unread: row.get("unread")?,
@@ -540,8 +553,9 @@ impl Db {
         let now = now();
         self.0.execute(
             "INSERT INTO threads (id, project_id, title, mode, cwd, branch, base_ref, owns_worktree, \
-             needs_setup, initial_prompt, status, status_at, created_at, updated_at, chrome) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8, ?9, 'stopped', ?10, ?10, ?10, ?11)",
+             needs_setup, initial_prompt, status, status_at, created_at, updated_at, chrome, \
+             start_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8, ?9, 'stopped', ?10, ?10, ?10, ?11, ?12)",
             params![
                 id,
                 t.project_id,
@@ -553,7 +567,8 @@ impl Db {
                 t.owns_worktree,
                 t.prompt,
                 now,
-                t.chrome
+                t.chrome,
+                t.start_at
             ],
         )?;
         Ok(id)
@@ -681,12 +696,13 @@ impl Db {
             .optional()?)
     }
 
-    /// The agent is about to start; its pane isn't known yet.
+    /// The agent is about to start; its pane isn't known yet. A scheduled one no longer waits for
+    /// its time.
     pub fn launching(&self, id: &str) -> Result<()> {
         self.0.execute(
             "UPDATE threads SET pane_id = NULL, status = 'starting', status_at = ?1, unread = 0, \
              updated_at = CASE lifecycle WHEN 'active' THEN updated_at ELSE ?1 END, \
-             lifecycle = 'active', snooze_until = NULL WHERE id = ?2",
+             lifecycle = 'active', snooze_until = NULL, start_at = NULL WHERE id = ?2",
             params![now(), id],
         )?;
         Ok(())
@@ -884,10 +900,11 @@ impl Db {
         self.done_following_up(id)
     }
 
-    /// `needs_setup` is whether its worktree has to be made again when it comes back.
+    /// `needs_setup` is whether its worktree has to be made again when it comes back. A scheduled
+    /// thread won't start by itself anymore.
     pub fn archive(&self, id: &str, needs_setup: bool) -> Result<()> {
         self.0.execute(
-            "UPDATE threads SET lifecycle = 'archived', snooze_until = NULL, unread = 0, \
+            "UPDATE threads SET lifecycle = 'archived', snooze_until = NULL, start_at = NULL, unread = 0, \
              needs_setup = ?, updated_at = ? WHERE id = ?",
             params![needs_setup, now(), id],
         )?;

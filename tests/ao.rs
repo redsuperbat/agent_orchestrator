@@ -1597,6 +1597,137 @@ fn a_shell_starts_a_thread_in_the_folders_project() {
     t.agent_says("fake startup");
 }
 
+// Threads that start later
+
+#[test]
+fn a_shell_schedules_a_thread() {
+    let t = Tmux::start();
+    t.thread("alpha");
+    t.ao_says(
+        "thread create --at 5s 'write beta'",
+        "Scheduled \"write beta\" for ",
+    );
+    t.wait("beta below alpha", |left, _| {
+        in_order(left, &["alpha", "Scheduled", "◇ write beta"])
+    });
+    let list = t.list("");
+    let line = list.lines().find(|l| l.contains("write beta")).unwrap();
+    assert!(
+        line.contains("scheduled") && line.contains("(starts "),
+        "{list}"
+    );
+    assert!(!Path::new(&t.path("repo/written.txt")).exists());
+    t.sees("✓ write beta");
+    // The selected one is still shown.
+    t.agent_says("did alpha");
+    assert!(Path::new(&t.path("repo/written.txt")).exists());
+    assert!(!t.list("").contains("(starts "));
+}
+
+#[test]
+fn a_thread_is_scheduled_in_the_sidebar_and_started_early() {
+    let t = Tmux::start();
+    t.keys(&["n"]);
+    t.sees("New thread");
+    t.type_text("alpha");
+    t.keys(&["BTab", "BTab"]);
+    t.type_text("someday");
+    t.keys(&["Enter"]);
+    t.sees("\"someday\" is not a time");
+    t.keys(&["BSpace"; 7]);
+    t.type_text("3h");
+    t.keys(&["Enter"]);
+    t.sees("◇ alpha");
+    t.sees("in 2h");
+    t.agent_says("Starts at ");
+
+    // Opening ao starts the others, but not this one.
+    t.keys(&["q"]);
+    t.wait("sidebar gone", |_, _| t.panes() == 1);
+    t.open();
+    t.sees("◇ alpha");
+    t.keys(&["s"]);
+    t.sees("it is scheduled");
+    t.keys(&["Enter"]);
+    t.agent_says("did alpha");
+    t.sees("✓ alpha");
+}
+
+#[test]
+fn a_scheduled_thread_starts_late_when_ao_was_closed() {
+    let t = Tmux::start();
+    t.keys(&["q"]);
+    t.wait("sidebar gone", |_, _| t.panes() == 1);
+    t.ao_says("thread create --at 1s 'write alpha'", "ao is not open");
+    std::thread::sleep(Duration::from_secs(2));
+    assert!(!Path::new(&t.path("repo/written.txt")).exists());
+    t.keys(&["clear", "Enter"]);
+    t.open();
+    t.sees("✓ write alpha");
+}
+
+#[test]
+fn an_archived_thread_is_no_longer_scheduled() {
+    let t = Tmux::start();
+    t.ao("thread create --at 6s 'write alpha'");
+    t.sees("◇ write alpha");
+    t.keys(&["g"]);
+    t.archive("write alpha");
+    std::thread::sleep(Duration::from_secs(7));
+    assert!(t.list("--all").contains("archived"));
+    assert!(!Path::new(&t.path("repo/written.txt")).exists());
+}
+
+#[test]
+fn a_scheduled_worktree_is_made_when_it_starts() {
+    let t = Tmux::start();
+    let create = "thread create --worktree --branch side";
+    t.ao_says(&format!("{create} --at 5s 'write alpha'"), "Scheduled");
+    assert!(!Path::new(&t.path("repo__worktrees/side")).exists());
+    t.ao_says(
+        &format!("{create} beta"),
+        "branch side is for the scheduled thread",
+    );
+    t.sees("✓ write alpha");
+    assert!(Path::new(&t.path("repo__worktrees/side/written.txt")).exists());
+}
+
+#[test]
+fn times_are_understood_or_refused() {
+    let t = Tmux::start();
+    for at in [
+        "0:00",
+        "'tomorrow 9:00'",
+        "2999-12-31T09:00",
+        "'2999-12-31 09:00'",
+        "'in 2h 30m'",
+    ] {
+        t.ao_says(&format!("thread create --at {at} alpha"), "Scheduled");
+    }
+    for at in [
+        "2999-12-31T09:00:00",
+        "2999-12-31T09:00:00.5",
+        "2999-12-31T09:00Z",
+        "2999-12-31T09:00:00Z",
+        "2999-12-31T09:00:00+01:00",
+        "PT2H",
+    ] {
+        t.ao_says(&format!("thread create --at {at} alpha"), "Scheduled");
+    }
+    // The same moment, whatever the offset and the time zone here.
+    let said = |at: &str| t.ao(&format!("thread create --at {at} alpha"));
+    let utc = said("2999-12-31T09:00:00Z");
+    assert_eq!(utc, said("2999-12-31T14:00:00+05:00"));
+    assert_ne!(utc, said("2999-12-31T09:00:00+05:00"));
+    for at in ["'2020-01-01 09:00'", "2020-01-01T09:00:00Z"] {
+        t.ao_says(&format!("thread create --at {at} beta"), "is in the past");
+    }
+    for at in ["25:00", "2999-12-31", "'someday 9:00'"] {
+        t.ao_says(&format!("thread create --at {at} beta"), "is not a time");
+    }
+    assert!(!t.list("").contains("beta"));
+}
+
 // Archiving with `ao thread archive`
 
 #[test]

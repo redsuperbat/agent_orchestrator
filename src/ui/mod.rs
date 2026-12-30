@@ -165,6 +165,7 @@ fn heading(app: &App, row: Row, now: i64) -> Option<&'static str> {
         Row::Thread(i) => match app.threads[i].group(now) {
             Group::Blocked | Group::YourTurn | Group::Archived => None,
             Group::Working => Some("Working"),
+            Group::Scheduled => Some("Scheduled"),
             Group::Snoozed => Some("Snoozed"),
             Group::Settled => Some("Settled"),
         },
@@ -177,10 +178,13 @@ fn thread_lines(app: &App, t: &Thread, now: i64, width: usize) -> Vec<Line<'stat
     let (icon, color) = match t.lifecycle {
         Lifecycle::Settled | Lifecycle::Archived => ("·", DIM),
         Lifecycle::Snoozed => ("z", Color::Magenta),
+        Lifecycle::Active if t.start_at.is_some() => ("◇", Color::Blue),
         Lifecycle::Active => icon(t, now),
     };
     let age = if app.naming.contains(&t.id) {
         spinner().into()
+    } else if let Some(at) = t.start_at {
+        format!("in {}", ago(at - now))
     } else {
         ago(now - t.updated_at)
     };
@@ -337,6 +341,7 @@ fn draw_form(f: &mut Frame, area: Rect, app: &App, form: &Form) {
             Field::Place => "Work in",
             Field::Branch => "Branch",
             Field::Base => "From",
+            Field::Start => "Start",
             Field::Chrome => "Chrome",
         };
         let height = if field == Field::Prompt {
@@ -388,6 +393,7 @@ fn draw_form(f: &mut Frame, area: Rect, app: &App, form: &Form) {
             }
             Field::Branch => text(&form.branch, "named after the prompt"),
             Field::Base => text(&form.base, ""),
+            Field::Start => text(&form.start, "right away"),
             Field::Project => {
                 f.render_widget(choice(app.projects[form.project].name.clone()), right);
             }
@@ -425,6 +431,9 @@ fn draw_form(f: &mut Frame, area: Rect, app: &App, form: &Form) {
         }
         (Field::Prompt, vim::Mode::Visual | vim::Mode::VisualLine) => {
             "y copy · d delete · c change · esc stop selecting"
+        }
+        (Field::Start, _) => {
+            "18:00 · tomorrow 9:00 · 2026-12-31 09:00 · 2h · enter start · esc cancel"
         }
         _ => "enter start · tab next field · ←→ change · esc cancel",
     };

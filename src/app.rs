@@ -6,7 +6,7 @@ use crate::{
     db::{self, Db, Lifecycle, Mode, Project, Status, Thread},
     follow_up, fuzzy, git,
     new::{self, New, Worktree},
-    pr, relocate, repos,
+    pr, relocate, repos, schedule,
     session::{self, Session},
     slash,
     tmux::{self, Screen},
@@ -226,6 +226,7 @@ pub enum Field {
     Place,
     Branch,
     Base,
+    Start,
     Chrome,
 }
 
@@ -241,6 +242,8 @@ pub struct Form {
     pub vim: Vim,
     pub branch: TextArea<'static>,
     pub base: TextArea<'static>,
+    /// When to start; empty for now.
+    pub start: TextArea<'static>,
     pub error: Option<String>,
     /// The project the prompt is kept in as a draft, and the prompt as kept.
     kept: (i64, String),
@@ -260,7 +263,7 @@ impl Form {
                 fields.extend([Field::Branch, Field::Base]);
             }
         }
-        fields.push(Field::Chrome);
+        fields.extend([Field::Start, Field::Chrome]);
         fields
     }
 
@@ -486,17 +489,34 @@ impl App {
         Ok(app)
     }
 
-    /// Start every agent that isn't running, unless its thread is archived: after the tmux server
-    /// restarted, none are.
+    /// Start every agent that isn't running, unless its thread is archived or scheduled: after the
+    /// tmux server restarted, none are.
     fn start_stopped(&mut self) -> Result<()> {
-        let size = self.screen.agent_size()?;
         let stopped: Vec<Thread> = self
             .threads
             .iter()
             .filter(|t| t.lifecycle != Lifecycle::Archived && t.pane_id.is_none())
+            .filter(|t| t.start_at.is_none())
             .cloned()
             .collect();
-        let failed: Vec<String> = stopped
+        self.start_all(&stopped)
+    }
+
+    /// Start the scheduled threads whose time has come, also when that was while ao was closed.
+    fn start_due(&mut self) -> Result<()> {
+        let now = db::now();
+        let is_due = |t: &&Thread| t.start_at.is_some_and(|at| at <= now);
+        let due: Vec<Thread> = self.threads.iter().filter(is_due).cloned().collect();
+        if due.is_empty() {
+            return Ok(());
+        }
+        self.start_all(&due)
+    }
+
+    /// Start these threads' agents, whichever is selected.
+    fn start_all(&mut self, threads: &[Thread]) -> Result<()> {
+        let size = self.screen.agent_size()?;
+        let failed: Vec<String> = threads
             .iter()
             .filter_map(|t| new::launch(&self.db, t, &size).err().map(|e| (t, e)))
             .map(|(t, e)| format!("could not start \"{}\": {e:#}", t.title))
@@ -627,6 +647,7 @@ impl App {
         }
         self.db.wake(db::now())?;
         self.refresh()?;
+        self.start_due()?;
         let needing = self.needing_now();
         let shown = self.selected_thread().map(|t| t.id.clone());
         let new = needing.difference(&self.needing);
@@ -932,6 +953,7 @@ impl App {
                 Field::Prompt => Some(&mut f.prompt),
                 Field::Branch => Some(&mut f.branch),
                 Field::Base => Some(&mut f.base),
+                Field::Start => Some(&mut f.start),
                 _ => None,
             },
             Modal::Import(i) => Some(&mut i.filter),
@@ -1252,6 +1274,9 @@ impl App {
         }
         if t.is_busy() {
             bail!("the agent is still busy: stop it with x first");
+        }
+        if t.start_at.is_some() {
+            bail!("it is scheduled: archive it with d if it isn't needed");
         }
         self.db.settle(&t.id)?;
         self.screen.close_terminal(&t.id);
@@ -1614,6 +1639,7 @@ impl App {
             vim: Vim::new(),
             branch: input(""),
             base: input(""),
+            start: input(""),
             error: None,
             kept: (self.projects[project].id, String::new()),
             commands: Vec::new(),
@@ -1708,6 +1734,7 @@ impl App {
             (_, Field::Prompt) => drop(form.prompt.input(key)),
             (_, Field::Branch) => drop(form.branch.input(key)),
             (_, Field::Base) => drop(form.base.input(key)),
+            (_, Field::Start) => drop(form.start.input(key)),
             (KeyCode::Up, _) => form.step(-1),
             (KeyCode::Down, _) => form.step(1),
             (_, Field::Project) if side != 0 => {
@@ -1725,13 +1752,15 @@ impl App {
         Ok(())
     }
 
-    /// Create the thread the form describes, and start it.
+    /// Create the thread the form describes, and start it unless that is for later.
     fn create(&mut self) -> Result<()> {
         let Some(Modal::NewThread(form)) = &self.modal else {
             return Ok(());
         };
         let project = &self.projects[form.project];
         let (branch, base) = (text(&form.branch), text(&form.base));
+        let start = Some(text(&form.start)).filter(|s| !s.is_empty());
+        let start_at = start.as_deref().map(schedule::parse).transpose()?;
         let t = new::create(
             &self.db,
             &New {
@@ -1740,6 +1769,7 @@ impl App {
                 mode: form.mode,
                 chrome: form.chrome,
                 prompt: form.prompt.lines().join("\n").trim(),
+                start_at,
                 worktree: (form.worktree == Some(true)).then_some(Worktree {
                     branch: Some(branch.as_str()).filter(|b| !b.is_empty()),
                     base: &base,
@@ -1749,6 +1779,12 @@ impl App {
         self.db.set_draft(project.id, "")?;
         self.close_modal()?;
         self.selected = Some(Sel::Thread(t.id.clone()));
+        if let Some(at) = start_at {
+            // A search could hide the new thread.
+            self.filter = None;
+            self.say(format!("Starts at {}", schedule::describe(at)));
+            return self.refresh();
+        }
         self.launch(&t)?;
         self.screen.focus_agent()
     }

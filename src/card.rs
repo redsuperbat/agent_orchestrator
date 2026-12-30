@@ -3,7 +3,7 @@
 use crate::{
     config,
     db::{Db, Status},
-    ui,
+    schedule, ui,
 };
 use color_eyre::Result;
 use ratatui::{
@@ -62,7 +62,15 @@ fn lines(db: &Db) -> Result<Vec<Line<'static>>> {
         lines.push(text.fg(Color::Yellow).into());
         lines.push("".into());
     }
-    if t.status == Status::Stopped {
+    if let Some(at) = t.start_at {
+        let at = schedule::describe(at);
+        let hint = format!("Starts at {at}. Press enter to start it now, or d to archive it.");
+        lines.push(hint.fg(Color::Yellow).into());
+        lines.push("".into());
+        lines.push("Prompt".bold().into());
+        let prompt = t.initial_prompt.as_deref().unwrap_or_default();
+        lines.extend(ui::plain_lines(prompt, 60));
+    } else if t.status == Status::Stopped {
         let hint = if t.conversation().is_some() {
             "Stopped. Press enter to resume the conversation."
         } else {

@@ -2,8 +2,8 @@
 
 use crate::{
     config,
-    db::{self, Db, Lifecycle, Status, Thread},
-    tmux,
+    db::{self, Db, Group, Lifecycle, Status, Thread},
+    schedule, tmux,
 };
 use color_eyre::Result;
 use std::collections::HashMap;
@@ -50,11 +50,14 @@ pub fn run(args: &Args) -> Result<()> {
     println!("{:8}  {:11}  {:width$}  NAME", "ID", "STATUS", "PROJECT");
     for t in &threads {
         let status = match t.lifecycle {
+            Lifecycle::Active if t.group(now) == Group::Scheduled => "scheduled",
             Lifecycle::Active => t.status.as_str(),
             lifecycle => lifecycle.as_str(),
         };
         let (id, project) = (t.short_id(), project(t));
-        println!("{id}  {status:11}  {project:width$}  {}", t.title);
+        let start = t.start_at.map(schedule::describe);
+        let start = start.map_or(String::new(), |at| format!("  (starts {at})"));
+        println!("{id}  {status:11}  {project:width$}  {}{start}", t.title);
     }
     Ok(())
 }

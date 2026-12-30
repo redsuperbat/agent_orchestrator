@@ -19,6 +19,7 @@ mod relocate;
 mod repos;
 mod resume;
 mod run;
+mod schedule;
 mod session;
 mod slash;
 mod tmux;

@@ -6,7 +6,7 @@ use crate::{
     db::{self, Db, Mode, NewThread, Project, Thread},
     git,
     hook::THREAD_VAR,
-    tmux,
+    schedule, tmux,
 };
 use color_eyre::{
     Result,
@@ -14,7 +14,7 @@ use color_eyre::{
 };
 use std::path::Path;
 
-/// Start a thread in the background. Agents can run this too.
+/// Start a thread in the background, now or later. Agents can run this too.
 #[derive(clap::Args)]
 pub struct Args {
     /// What to ask the new thread's agent. It knows nothing about the current conversation.
@@ -35,6 +35,10 @@ pub struct Args {
     /// Turn on Claude in Chrome, so the agent can use the browser.
     #[arg(long)]
     chrome: bool,
+    /// Start at this time instead of now: 18:00, "tomorrow 9:00", "2026-12-31 09:00", or 2h for
+    /// two hours from now. ISO 8601 works too, such as 2026-12-31T09:00:00+01:00. ao has to be open then, or starts it when it is opened next.
+    #[arg(long, value_name = "TIME")]
+    at: Option<String>,
 }
 
 pub fn run(args: &Args) -> Result<()> {
@@ -42,8 +46,13 @@ pub fn run(args: &Args) -> Result<()> {
     if prompt.is_empty() {
         bail!("the prompt is empty");
     }
-    // Asked first, so nothing is created when tmux can't be reached.
-    let size = tmux::own_size()?;
+    let start_at = args.at.as_deref().map(schedule::parse).transpose()?;
+    // Asked first, so nothing is created when tmux can't be reached. The sidebar starts a
+    // scheduled one.
+    let size = match start_at {
+        Some(_) => None,
+        None => Some(tmux::own_size()?),
+    };
     let cfg = Config::load()?;
     let db = Db::open(&config::data_dir())?;
     let scratch = scratch_project(&db)?;
@@ -62,16 +71,26 @@ pub fn run(args: &Args) -> Result<()> {
             mode: caller.map_or(cfg.mode, |t| t.mode),
             chrome: args.chrome,
             prompt,
+            start_at,
             worktree: args.worktree.then_some(Worktree {
                 branch: args.branch.as_deref(),
                 base: &base,
             }),
         },
     )?;
-    launch(&db, &t, &size)?;
-    println!("Started \"{}\" in {}", t.title, t.cwd);
+    if let Some(size) = size {
+        launch(&db, &t, &size)?;
+        println!("Started \"{}\" in {}", t.title, t.cwd);
+    }
+    if let Some(at) = start_at {
+        let at = schedule::describe(at);
+        println!("Scheduled \"{}\" for {at} in {}", t.title, t.cwd);
+    }
     if let Some(branch) = &t.branch {
         println!("on the new branch {branch}, from {base}");
+    }
+    if start_at.is_some() && !schedule::sidebar_runs() {
+        println!("ao is not open: it has to be then, or starts the thread when you open it next");
     }
     Ok(())
 }
@@ -133,6 +152,8 @@ pub struct New<'a> {
     /// Turn on Claude in Chrome. Otherwise Claude's own settings decide.
     pub chrome: bool,
     pub prompt: &'a str,
+    /// When it is to start, if not now.
+    pub start_at: Option<i64>,
     pub worktree: Option<Worktree<'a>>,
 }
 
@@ -144,6 +165,9 @@ pub struct Worktree<'a> {
 
 /// Add a thread, without starting it.
 pub fn create(db: &Db, new: &New) -> Result<Thread> {
+    if new.start_at.is_some() && new.prompt.is_empty() {
+        bail!("a thread that starts later needs a prompt");
+    }
     let path = &new.project.path;
     let title = db::title_from(new.prompt);
     let (mut cwd, mut branch, mut base) = (path.clone(), None, None);
@@ -156,6 +180,12 @@ pub fn create(db: &Db, new: &New) -> Result<Thread> {
             .unwrap_or_else(|| format!("thread-{}", short_id()));
         git::check_worktree(&top, &name, w.base)?;
         cwd = git::worktree_path(&top, &name);
+        // Its branch and worktree are only made when it starts.
+        let threads = db.threads()?;
+        let mut scheduled = threads.iter().filter(|t| t.start_at.is_some());
+        if let Some(t) = scheduled.find(|t| t.cwd == cwd) {
+            bail!("branch {name} is for the scheduled thread \"{}\"", t.title);
+        }
         (branch, base) = (Some(name), Some(w.base));
     } else if new.scratch {
         let name = title.as_deref().and_then(slug);
@@ -178,6 +208,7 @@ pub fn create(db: &Db, new: &New) -> Result<Thread> {
         base_ref: base,
         owns_worktree: branch.is_some(),
         prompt: (!new.prompt.is_empty()).then_some(new.prompt),
+        start_at: new.start_at,
     })?;
     db.thread(&id)?.ok_or_else(|| eyre!("the thread is gone"))
 }
